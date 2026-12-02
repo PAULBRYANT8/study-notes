@@ -2,13 +2,14 @@
 title: Pipeline Parallel (PP)
 type: concept
 created: 2026-08-15
-updated: 2026-08-15
+updated: 2026-12-01
 tags: [pytorch, 分布式, pipeline-parallel, 并行训练, 大模型]
 sources:
   - https://docs.pytorch.org/docs/stable/distributed.pipelining.html
   - https://arxiv.org/abs/2104.04473
   - "[[tensor-parallel]]"
   - "[[context-parallel]]"
+  - "[[raw/2026-12-01-megascale]]"
 ---
 
 **Pipeline Parallel（流水线并行，PP）沿模型深度切分网络层：每个 stage 只保存连续的一段 Transformer layers，micro-batch 像流水一样依次经过这些 stage。**
@@ -368,6 +369,8 @@ stage 1:
 
 ## 参考资料
 
+- [[pipefill|PipeFill]] 用其他作业填补空闲时隙，[[wlb-llm|WLB-LLM]] 通过重排变长文档减少微批次耗时差异，[[flextrain|FlexTrain]] 则研究弹性调整流水线深度时的数值一致性。
+- [[megascale]] 的图 4 展示交错 1F1B 中如何拆开发送和接收，使上一微批次的发送与本阶段下一次计算重叠。
 - [PyTorch Pipeline Parallelism](https://docs.pytorch.org/docs/stable/distributed.pipelining.html)
 - [GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism](https://arxiv.org/abs/1811.06965)
 - [PipeDream-2BW / Interleaved 1F1B](https://arxiv.org/abs/2104.04473)

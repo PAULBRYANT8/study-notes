@@ -2,7 +2,7 @@
 title: Context Parallel (CP)
 type: concept
 created: 2026-07-25
-updated: 2026-11-06
+updated: 2026-12-01
 tags: [pytorch, 分布式, 长序列, attention]
 sources: ["[[2026-07-25-pytorch-cp-source]]"]
 ---
@@ -55,6 +55,8 @@ Context Parallel（上下文并行，CP）是**沿序列维度**切分张量的�
 - 假定 batch 维是 dim 0
 
 ## 不同路径的约束与显存边界
+
+变长文档打包时，各 rank 即使分到同样多的 token，面对的因果注意力工作量也可能不同。[[wlb-llm|WLB-LLM]] 将逐文档切分与微批次打包一起评估，图 12 对比了不同粒度的切分策略。
 
 [[2026-07-25-pytorch-cp-source]] 中 `seq_length % (2 * world_size) == 0` 的检查出现在 HeadTail 索引生成片段，不能只凭它推断所有 CP 均衡器和 attention 后端都具有同一约束。PTRR、BlockMask 和因果检查的具体条件分别见 [[ptrr-load-balancer]]、[[cp-sequence-sharding]] 和 [[cp-load-balancers]]；这些笔记中未被原始摘录展示的实现细节仍需核对对应提交。
 

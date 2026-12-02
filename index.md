@@ -6,8 +6,39 @@
 
 ### Papers
 
+#### 模型架构
+
 - [[deepseekmoe]] — 细粒度与共享专家、路由归并、负载均衡及不同规模的专家部署
 - [[glu-variants-improve-transformer]] — 门控 FFN、张量形状、投影融合与张量并行拆分
+
+#### 生产训练、诊断与容错
+
+- [[megascale|MegaScale]] — 从通信重叠到故障恢复，理解万卡训练的单步与全程效率
+- [[llama-3-herd|Llama 3 技术报告]] — Meta 如何维持万卡训练的有效时间
+- [[understanding-stragglers|Understanding Stragglers]] — 用反事实分析估算慢节点拖累了多少训练时间
+- [[traincheck|TrainCheck]] — 从训练轨迹推断不变量，发现没有报错的训练错误
+- [[aegis|AEGIS]] — 在线感知并复核训练中的静默数据损坏
+- [[sdchunter|SDCHunter]] — 用出错时的训练输入和算子定位故障 GPU
+- [[trainmover|TrainMover]] — 提前准备接替节点，缩短故障切换停顿
+- [[opguard|OpGuard]] — 对齐两次训练，定位第一个逐位不一致的算子边界
+- [[robustrl|RobustRL]] — 按 trainer 和 rollout 角色隔离后训练故障
+
+#### 并行训练、算子与性能建模
+
+- [[wlb-llm|WLB-LLM]] — 在微批次间和上下文并行组内平衡注意力负载
+- [[pipefill|PipeFill]] — 在流水线气泡里调度另一个作业
+- [[flextrain|FlexTrain]] — 弹性增减 GPU 时保持训练数值一致
+- [[zorse|Zorse]] — 混用不同 GPU 时怎样安排流水线与 ZeRO 分片
+- [[hexiscale|HexiScale]] — 跨 DP、PP、TP 为异构设备分配不等量工作
+- [[moeblaze|MoEBlaze]] — 减少专家路由和中间激活产生的显存流量
+- [[charon|Charon]] — 用算子图模拟大模型训练与推理配置
+
+#### 多智能体训练与编排
+
+- [[dr-mas|Dr. MAS]] — 按智能体归一化优势，稳定协作式强化学习
+- [[mas-gpt|MAS-GPT]] — 让模型按问题生成可执行的多智能体系统
+- [[malt|MALT]] — 从多角色推理树中学习生成、验证与修订
+- [[mas-orchestra|MAS-Orchestra]] — 学习一次性编排，并检验哪些任务受益于多智能体
 
 ### PyTorch TP
 
@@ -26,6 +57,7 @@
 
 ## Concepts
 
+- [[training-efficiency-metrics]] — 用 tokens/s、MFU 和有效训练时间占比分别读懂单步与全程效率
 - [[hdl-arithmetic-synthesis]] — HDL 算术位宽、有符号数与 FPGA 综合，解读 XAPP215 的适用边界
 
 - [[linux-essential-commands]] — 从终端、文件与日志到进程、远程连接和日常工作练习的 Linux 入门
@@ -63,6 +95,9 @@
 
 ## Raw
 
+- 生产训练、诊断与容错：[[2026-12-01-megascale|MegaScale]]、[[2026-12-01-llama-3-herd|Llama 3 技术报告]]、[[2026-12-01-understanding-stragglers|Understanding Stragglers]]、[[2026-12-01-traincheck|TrainCheck]]、[[2026-12-01-aegis|AEGIS]]、[[2026-12-01-sdchunter|SDCHunter]]、[[2026-12-01-trainmover|TrainMover]]、[[2026-12-01-opguard|OpGuard]]、[[2026-12-01-robustrl|RobustRL]]
+- 并行训练、算子与性能建模：[[2026-12-01-wlb-llm|WLB-LLM]]、[[2026-12-01-pipefill|PipeFill]]、[[2026-12-01-flextrain|FlexTrain]]、[[2026-12-01-zorse|Zorse]]、[[2026-12-01-hexiscale|HexiScale]]、[[2026-12-01-moeblaze|MoEBlaze]]、[[2026-12-01-charon|Charon]]
+- 多智能体训练与编排：[[2026-12-01-dr-mas|Dr. MAS]]、[[2026-12-01-mas-gpt|MAS-GPT]]、[[2026-12-01-malt|MALT]]、[[2026-12-01-mas-orchestra|MAS-Orchestra]]
 - [[2026-11-19-xapp215-hdl-arithmetic]] — Xilinx XAPP215 原始 PDF 与来源信息
 
 - [[2026-08-12-pip-requirements-file-format]] — pip Requirements File Format v26.2.1 官方页面事实摘录

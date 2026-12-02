@@ -2,11 +2,12 @@
 title: 分布式训练与推理 Infra 基础
 type: query
 created: 2026-08-31
-updated: 2026-08-31
+updated: 2026-12-01
 tags: [ai-infra, distributed-systems, kubernetes, ray, observability, reliability]
 sources:
   - "[[npu-training-adaptation-learning-path]]"
   - "[[communication-and-parallelism]]"
+  - "[[raw/2026-12-01-megascale]]"
 ---
 
 # 分布式训练与推理 Infra 基础
@@ -50,6 +51,10 @@ Infra 能力的边界，是能解释一个多机多卡任务从提交、调度�
 对每一步写出：输入、输出、依赖、超时、幂等性、可观测信号和失败后的回滚方式。这个框架能把“会调模型”提升到“能运营系统”。
 
 ## 实践项目
+
+生产作业的中断频率可查 [[llama-3-herd|Llama 3 报告]] 的表 5。遇到吞吐下降，可参照 [[understanding-stragglers]] 估算慢节点的影响；遇到数值异常，[[aegis|AEGIS]] 先在线检测，[[sdchunter|SDCHunter]] 再用已知出错的负载定位设备。恢复过程可对照 [[trainmover|TrainMover]] 的节点切换和 [[robustrl|RobustRL]] 的按角色重启。
+
+[[megascale]] 提供了一个万卡生产案例。可对照图 5 梳理从心跳异常到隔离节点、替换节点和检查点恢复的过程，再用 §6.3 的慢节点案例练习区分「网络传得慢」和「某个 rank 到得晚」。衡量恢复成本时可参照 [[training-efficiency-metrics]]。
 
 - 用 Docker 启动一个多进程 NPU demo，故意注入 rank 配置错误、网络端口冲突和设备不可见，写 runbook。
 - 用 Prometheus/Grafana 或轻量替代品采集训练吞吐、通信等待、设备利用率和 OOM。

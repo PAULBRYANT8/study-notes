@@ -36,3 +36,6 @@
 - 2026-11-06 结合 DeepTutor 和 pip 26.2.1 隔离解析验证，补充续行、注释与 editable VCS 示例 —— [[pip-requirements-file-format]]、[[index]]、[[log]]
 
 - 2026-11-19 归档 XAPP215 原始 PDF，整理 HDL 算术与 FPGA 综合并回链 Verilog 基础 —— [[2026-11-19-xapp215-hdl-arithmetic]]、[[hdl-arithmetic-synthesis]]、[[Verilog零基础入门与菜鸟教程知识梳理]]、[[index]]、[[log]]
+- 2026-12-01 归档 NSDI 2024 万卡训练论文并整理通信重叠、故障恢复和效率指标，补充学习路径与索引 —— [[2026-12-01-megascale]]、[[megascale]]、[[training-efficiency-metrics]]、[[pipeline-parallel]]、[[distributed-infra]]、[[index]]。
+- 2026-12-01 补齐训练系统与多智能体阅读清单的 19 篇原文和笔记，与已有 [[megascale]] 汇总到 [[index]]。新增 [[llama-3-herd]]、[[understanding-stragglers]]、[[traincheck]]、[[wlb-llm]]、[[aegis]]、[[sdchunter]]、[[trainmover]]、[[opguard]]、[[robustrl]]、[[pipefill]]、[[flextrain]]、[[zorse]]、[[hexiscale]]、[[moeblaze]]、[[charon]]、[[dr-mas]]、[[mas-gpt]]、[[malt]]、[[mas-orchestra]]；回链 [[pipeline-parallel]]、[[context-parallel]]、[[distributed-infra]]、[[dp-fsdp-zero-ep-parallelism]]。
+- 2026-12-02 依据已归档 PDF 扩写论文精读，在方法、对照实验与适用边界旁增加原文页码链接。训练可靠性与诊断：[[megascale]]、[[llama-3-herd]]、[[understanding-stragglers]]、[[traincheck]]、[[aegis]]、[[sdchunter]]、[[trainmover]]、[[opguard]]、[[robustrl]]；并行系统：[[wlb-llm]]、[[pipefill]]、[[flextrain]]、[[zorse]]、[[hexiscale]]、[[moeblaze]]、[[charon]]；多智能体：[[dr-mas]]、[[mas-gpt]]、[[malt]]、[[mas-orchestra]]。

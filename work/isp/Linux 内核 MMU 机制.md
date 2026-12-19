@@ -274,7 +274,7 @@ $$
 | 数据正确但软件超时 | 比较状态轮询、设备中断使能、屏蔽位、中断路由、处理函数和完成回调 | 任务已完成，通知链路丢失 |
 | DMA 自检通过，业务结果仍错 | 分段检查输入、计算单元参数、中间结果、写回和输出校验 | 搬运正确，计算配置或后处理仍可能错误 |
 
-PCIe 设备能响应 CPU 的 BAR 访问，也可能尚未被允许主动发起 DMA。Linux 的 `pci_set_master()` 用于启用 Bus Master，见 [Linux PCI 驱动文档](https://docs.kernel.org/PCI/pci.html)。
+PCIe 设备能响应 CPU 的 BAR 访问，也可能尚未被允许主动发起 DMA。Linux 的 `pci_set_master()` 用于启用 Bus Master，见 [Linux PCI 驱动文档](https://docs.kernel.org/PCI/pci.html)。第 10 节用本机 NVMe SSD 说明如何分别验证寄存器访问、DMA 和完成通知。
 
 **验证顺序**　先在两个实例中选择手册允许测试的普通 RW 字段，分别写入合法且不同的值，确认互不影响，再搬运一段已知数据并逐字节比较，随后测试跨页、非零起始偏移和多实例并发，最后核对业务输出与完成通知。每一步只能证明当次覆盖的路径。
 
@@ -300,11 +300,208 @@ grep -E 'Node [0-9]+, zone|spanned|present |managed ' /proc/zoneinfo
 
 # PCIe 与 IOMMU。将示例设备号换成目标设备的 BDF
 lspci -nn
-lspci -s 81:00.0 -vv
-readlink /sys/bus/pci/devices/0000:81:00.0/iommu_group
+lspci -s 55:00.0 -vv
+readlink /sys/bus/pci/devices/0000:55:00.0/iommu_group
 sudo dmesg | grep -Ei 'iommu|dmar|smmu|fault'
 ```
 
 `/proc/iomem` 展示 CPU 侧的资源布局，不能用它直接验证某个 IOVA。IOMMU Group 能说明隔离关系，具体映射要结合驱动的映射记录、请求上下文和故障日志复查。
 
 关于 CPU 寄存器堆和时序逻辑，另见 [[HIRISCV-WFI异常处理旁路与寄存器堆]] 和 [[Verilog零基础入门与菜鸟教程知识梳理]]。
+
+## 10. PCIe 如何把主机、寄存器和 DMA 连起来
+
+**PCIe（Peripheral Component Interconnect Express，高速外围组件互连）是主机与外设之间的高速串行互连标准。** NVMe SSD、网卡、GPU 或 NPU 加速卡是使用这套标准的设备。芯片框图中的 PCIe 模块通常是控制器，负责在片内互连与 PCIe 链路之间收发事务。
+
+> [!question] 为什么本机 SSD 的寄存器窗口只有 16 KiB？
+> 本机 NVMe SSD 的 BAR0 窗口只有 16 KiB。驱动通过这个窗口配置控制器、更新队列指针。读盘时，控制器通过 DMA 把数据写到主机缓冲区。**寄存器窗口大小、单次 I/O 长度和 SSD 容量各有不同的含义。**
+
+### 10.1 谁连接谁
+
+```text
+主机 CPU ── 主机互连 ── 内存控制器 ── DDR
+                │
+          Root Complex
+           ├── Root Port ── PCIe 链路 ── NVMe SSD（端点）
+           └── Root Port ── PCIe 链路 ── Switch
+                                           ├── NPU 0（端点）
+                                           └── NPU 1（端点）
+```
+
+- **Root Complex（RC，根复合体）** 连接主机的处理器、内存子系统与 PCIe 层次结构。Root Port 是面向下游的根端口。
+- **Endpoint（EP，端点）** 提供存储、计算或网络等功能。主机访问设备寄存器时，端点响应请求。设备执行 DMA 时，端点又可以主动发出请求。
+- **Switch（交换机）** 扩展下游端口并转发数据包。多个端点访问主机时可能争用同一条上行链路。设备间 P2P 直传还要看拓扑、访问控制、设备和驱动是否支持。
+- **AXI 与 NoC** 常用于片内。以独立加速卡为例，主机请求经 PCIe 到达卡上的控制器，再经桥和片内互连到达 DMA 或计算模块。若 CPU 和 ISP 集成在同一 SoC，访问 ISP 寄存器可以直接走片内互连。
+
+上图是示意拓扑。本机实测的 SSD 路径只有一个 Root Port 和一个端点，详见第 10.4 节。参考 [TI PCIe 架构与拓扑](https://www.ti.com/lit/ug/sprugs6d/sprugs6d.pdf#page=28)。
+
+### 10.2 一条链路有多快
+
+一个 Lane 含一对发送差分线和一对接收差分线，可全双工工作。多条 Lane 组成一条 Link。`×4` 表示同时使用四条 Lane。两端在链路训练中协商速率与宽度，排查性能时应同时看最大能力 `LnkCap` 和实际状态 `LnkSta`。
+
+下表为扣除线路编码开销后的**单向理论带宽**，按十进制 GB/s 计。GT/s 表示每秒十亿次传输。数据包头、流控、读响应延迟、设备和软件开销还会降低业务吞吐。
+
+| 代际 | 每 Lane 速率 | 编码 | ×1 | ×4 | ×8 | ×16 |
+|---|---:|---|---:|---:|---:|---:|
+| PCIe 1.0 | 2.5 GT/s | 8b/10b | 0.25 | 1.00 | 2.00 | 4.00 |
+| PCIe 2.0 | 5 GT/s | 8b/10b | 0.50 | 2.00 | 4.00 | 8.00 |
+| PCIe 3.0 | 8 GT/s | 128b/130b | 0.985 | 3.94 | 7.88 | 15.75 |
+| PCIe 4.0 | 16 GT/s | 128b/130b | 1.97 | 7.88 | 15.75 | 31.51 |
+| PCIe 5.0 | 32 GT/s | 128b/130b | 3.94 | 15.75 | 31.51 | 63.02 |
+
+以本机 SSD 的 PCIe 3.0 ×4 为例，先乘 Lane 数和编码效率，再将 bit 换算成 Byte。
+
+$$
+B_{\text{单向}}=8\times 10^9\times 4\times\frac{128}{130}\div 8
+\approx 3.94\times10^9\ \mathrm{B/s}.
+$$
+
+同理，PCIe 4.0 ×16 单向约 31.51 GB/s。两个方向的带宽可以同时使用，但不能相加来估算一次单向拷贝的速度。参考 [PCI-SIG 各代链路带宽表](https://pcisig.com/sites/default/files/files/PCI-SIG-Seamless_Transition_to_PCIe_5.0_in_System_Implementations_FINAL.pdf#page=6)。
+
+### 10.3 主机如何发现设备，再找到业务寄存器
+
+链路建立后，固件与操作系统通过**配置空间**枚举设备。系统读取厂商 ID、设备 ID、类别和能力，分配或确认地址窗口，Linux 再按设备信息匹配驱动。PCIe 还提供链路错误报告、电源管理等能力。热插拔要有平台、端口及软件配合，设备热插拔与第 4 节系统 RAM 的上下线是两套流程。
+
+先区分两种访问。两处都出现 `0x10` 时，仅看这个数值无法确定访问目标。
+
+| 访问对象 | 如何定位 | 偏移 `0x10` 的含义 |
+|---|---|---|
+| 普通端点的 Type 0 配置空间 | PCI 域、总线号、设备号、功能号和配置偏移 | BAR0 寄存器本身 |
+| NVMe 控制器的 MMIO 窗口 | 已分配的 Memory BAR 基址加设备内偏移 | NVMe 的 INTMC（中断屏蔽清除）寄存器 |
+
+PCIe 每个 Function 最多有 4 KiB 配置空间。不同 Function 可以复用同一配置偏移。普通 Type 0 配置头的 `0x00` 为厂商 ID 和设备 ID，`0x04` 起为 Command 和 Status，`0x10` 到 `0x24` 有六个 32 位 BAR 槽。**BAR（Base Address Register）描述设备对外暴露的资源窗口。** 一个 64 位 Memory BAR 连用两个槽，所以下一个独立窗口可能从 BAR2 开始。
+
+以独立 NPU 卡为例，硬件可以用 BAR0 暴露控制寄存器、BAR2 暴露 DMA 寄存器、BAR4 暴露部分 HBM。具体分配由设备设计决定。主桥可能转换 CPU 物理地址和 PCIe 总线地址，不能假定两个地址总相等。驱动应使用 Linux 提供的资源和 `pci_iomap()` 等接口，再按设备手册用 `readl()`、`writel()` 访问。参见 [Linux PCI 配置寄存器定义](https://github.com/torvalds/linux/blob/master/include/uapi/linux/pci_regs.h#L37-L103)和 [Linux DMA 指南中的主桥地址示例](https://docs.kernel.org/core-api/dma-api-howto.html)。
+
+### 10.4 本机实测：按 BDF 找到 BAR，再计算 NVMe 寄存器地址
+
+以下为 2026-12-19 在本机用 `lspci` 和 Linux sysfs 只读核对的结果。BDF 和资源地址是本次枚举结果，换机器或调整拓扑后应重新读取。
+
+| 项目 | 实测结果 |
+|---|---|
+| 上游根端口 | Intel Tiger Lake-LP Root Port #9，`0000:00:1d.0`，驱动 `pcieport` |
+| 端点 | 长江存储 PC005 NVMe SSD，`0000:55:00.0`，厂商及设备 ID 为 `1e49:1001`，驱动 `nvme` |
+| 链路 | 两端当前与最大能力均为 8.0 GT/s ×4 |
+| BAR0 原始值 | 配置偏移 `0x10` 低 32 位为 `0x5C200004`，`0x14` 高 32 位为 `0x00000000` |
+| Linux 资源范围 | `0x5C200000` 到 `0x5C203FFF`，含两端，共 16 KiB |
+| Command 与中断 | `0x0406`，Memory Space 和 Bus Master 均启用，传统 INTx 禁用。`msi_irqs` 中另查到 9 个已分配的 MSI-X 向量 |
+
+`0000:55:00.0` 中，`0000` 是 PCI 域，`55`、`00`、`0` 依次是 Bus、Device、Function（BDF），均为十六进制。两个设备都能有配置偏移 `0x10`，因为配置访问还指定了目标 Function。
+
+**为什么原始值比基地址大 4？** Memory BAR 低四位记录属性。低位 `0x4` 表示这是一个 64 位、不可预取的内存窗口。屏蔽属性位后和高 32 位拼接，得到 PCIe 侧基址。本机对应的 CPU 物理资源起点与该值恰好相同。
+
+```text
+低位地址部分    0x5C200004 & 0xFFFFFFF0 = 0x5C200000
+合并高位        (0x00000000 << 32) | 0x5C200000 = 0x5C200000
+窗口大小        0x5C203FFF - 0x5C200000 + 1 = 0x4000 = 16 KiB
+```
+
+窗口大小依据 Linux `resource` 中的起止值计算。下面的地址由本机资源基址和 [Linux NVMe 寄存器定义](https://github.com/torvalds/linux/blob/master/include/linux/nvme.h#L120-L150)推算，未直接读写 SSD 业务寄存器。
+
+| 寄存器 | 窗口内偏移 | 本机 CPU 物理地址 | 用途 |
+|---|---|---|---|
+| CAP | `0x0000` | `0x5C200000` | 控制器能力，包括门铃间距 |
+| VS | `0x0008` | `0x5C200008` | NVMe 版本 |
+| CC | `0x0014` | `0x5C200014` | 控制器配置 |
+| CSTS | `0x001C` | `0x5C20001C` | 控制器状态 |
+| AQA | `0x0024` | `0x5C200024` | 管理队列属性 |
+| ASQ | `0x0028` | `0x5C200028` | 保存管理提交队列的 DMA 基址 |
+| ACQ | `0x0030` | `0x5C200030` | 保存管理完成队列的 DMA 基址 |
+| SQ0 Tail Doorbell | `0x1000` | `0x5C201000` | 通知控制器管理提交队列的新尾索引 |
+
+这里再次出现第 1 节的区别。`0x5C200028` 是 ASQ 寄存器所在位置。ASQ 中保存的值才是控制器取管理命令时使用的队列地址。
+
+### 10.5 从一次读盘看清 PCIe 请求的方向
+
+PCIe 的物理层负责链路训练、编码和串行收发，数据链路层负责逐跳可靠传输，事务层用 TLP（Transaction Layer Packet）表达请求和响应。看 ESL 日志时，先找出**谁发起请求、谁的地址被访问**。
+
+| 动作 | 请求经过链路的方向 | 主要事务 |
+|---|---|---|
+| 主机访问设备配置空间 | 主机 → 端点 | CfgRd / CfgWr，返回带数据或不带数据的完成响应 |
+| CPU 读取设备状态 | 主机 → 端点 | Memory Read（MRd），端点返回带数据的 Completion（CplD） |
+| CPU 写入门铃 | 主机 → 端点 | Memory Write（MWr），普通投递式写不返回事务层 Completion |
+| SSD 取主机内存中的命令或读取待写盘数据 | 端点 → 主机 | SSD 发 MRd，主机用一个或多个 CplD 下传数据 |
+| SSD 把读盘数据写回主机缓冲区 | 端点 → 主机 | SSD 发携带数据的 MWr |
+
+**应用程序读盘，对应 SSD 向主机内存写数据。** 应用程序关心从哪个存储设备取数据，PCIe 事务描述的是谁在访问哪段内存。反过来，写盘时 SSD 通常主动读取主机缓冲区。
+
+CPU 直接通过映射窗口搬运数据时，处理器执行具体的读写操作，这类方式常称为 PIO。使用 DMA 时，CPU 准备缓冲区、提交命令，后续数据请求由设备发起。PCIe 链路可以承载这两类访问。
+
+假设一次 4 KiB 读取未命中页缓存，实际到达 NVMe 设备，提交队列（SQ）、完成队列（CQ）和数据缓冲区都位于主机 RAM。以下展示常见的门铃加中断流程。
+
+```mermaid
+sequenceDiagram
+    participant D as Linux NVMe 驱动
+    participant M as 主机内存
+    participant E as SSD 控制器
+    D->>M: 写入 I/O SQ 命令及数据缓冲区地址
+    D->>E: MMIO 写 SQ 尾门铃，提交新尾索引
+    E->>M: MRd 读取命令
+    M-->>E: CplD 返回命令内容
+    E->>E: 取得所请求的存储数据
+    E->>M: MWr 把数据写入主机缓冲区
+    E->>M: MWr 写入 CQ 完成项
+    E-->>D: MSI-X 通知主机处理完成队列
+    D->>M: 检查命令标识和完成状态
+    D->>E: MMIO 写 CQ 头门铃，归还队列槽位
+```
+
+- **队列与门铃**　提交队列存命令，完成队列存完成状态，读出的业务数据写到单独的缓冲区。门铃传递更新后的索引。SQ0/CQ0 专用于管理命令，普通读写使用非零编号的 I/O 队列。相邻门铃间距由 `CAP.DSTRD` 决定。仅当 `DSTRD=0` 时，SQ1 尾门铃和 CQ1 头门铃的偏移才分别为 `0x1008` 和 `0x100C`。本机未实测该字段。
+- **完成响应与业务完成**　PCIe CplD 表示某个读请求返回了数据。控制器取到 SQ 命令时，业务可能刚开始。NVMe 的 CQ 条目才记录对应命令的执行状态，完成也可能带错误码。
+- **中断与轮询**　MSI/MSI-X 由设备向系统配置的消息地址发起特殊写入来触发中断。MSI-X 可独立配置多个向量，控制器也可能合并通知。驱动可以轮询 CQ，因此中断次数与完成命令数不必一一相等。
+
+参见 [NVMe PCIe 传输规范的门铃布局](https://nvmexpress.org/wp-content/uploads/NVM-Express-PCIe-Transport-Specification-1.0c-2022.10.03-Ratified.pdf#page=10)、[同一规范附录 A 的命令提交流程](https://nvmexpress.org/wp-content/uploads/NVM-Express-PCIe-Transport-Specification-1.0c-2022.10.03-Ratified.pdf#page=36)和 [Linux MSI/MSI-X 指南](https://docs.kernel.org/PCI/msi-howto.html)。
+
+### 10.6 回到 ESL：为什么能读寄存器，DMA 却不动
+
+在第 8 节的排查流程中，先把主机和端点之间的访问分成两个方向。下面采用一张假想 NPU 卡，所有地址都用于说明转换关系，与上面的 SSD 实测值无关。假设主桥对该 BAR 使用相同的 CPU 物理地址和 PCIe 地址。
+
+```text
+入站 Inbound（站在端点一侧看）
+CPU 写入值 0x80000000 → MMIO PA 0x50000004 → PCIe MWr
+→ 端点命中 BAR2，窗口基址 0x50000000，偏移 0x04
+→ 入站地址转换 → 片内 0x10000004 → DMA.SRC_ADDR 保存 0x80000000
+
+出站 Outbound
+DMA 启动 → 取出源 IOVA 0x80000000 → PCIe MRd
+→ 主机 IOMMU 按请求源及地址域翻译 → RAM PA 0x12345000
+→ 主机返回 CplD → 端点接收数据并写入本地 HBM
+```
+
+这里假设出站地址直接透传，物理地址与 IOVA 的对应关系沿用第 1 节。部分控制器还使用 ATU（Address Translation Unit）把片内出站窗口转换为 PCIe 地址。例如设备可以访问片内 `0x90000000`，由出站 ATU 产生 PCIe 地址 `0x80000000`，再进入主机 IOMMU。应按硬件设计确认这笔请求是否经过出站 ATU。若模型已在互连层完成重映射，目标模块再转换一次就会访问错误位置。参见 [Linux PCI 端点控制器框架](https://docs.kernel.org/PCI/endpoint/pci-endpoint.html)。
+
+| 检查点 | 观察什么 | 可以定位的问题 |
+|---|---|---|
+| 链路与枚举 | BDF、厂商/设备 ID、实际速率和宽度 | 链路未建立、配置空间未注册、协商降速或降宽 |
+| CPU → 设备 | Command bit 1、BAR 范围、命中实例、片内偏移和 RW 回读 | Memory Space 未使能、窗口重叠、入站转换或寄存器回调错误 |
+| 设备 → 主机 | Command bit 2、DMA 启动事件、出站请求地址、读写方向及请求源 | Bus Master 未使能、模型只存了寄存器值、出站 ATU 或高位地址错误 |
+| 主机内存访问 | 目标域、IOVA 全范围、权限、错误响应和数据校验 | 映射缺页、地址截断、命中其他有效页或缓存同步遗漏 |
+| 完成通知 | CQ 内容、门铃索引、中断向量、屏蔽状态和驱动回调 | 任务已完成但通知丢失，或驱动消费了错误队列 |
+
+以普通端点为例，**Memory Space Enable 允许响应主机的 Memory BAR 访问，Bus Master Enable 允许设备主动发起普通 DMA 请求。** 两位可以分别设置。本机的 `0x0406` 同时置位 bit 1、bit 2 和 bit 10。bit 10 只表示禁用传统 INTx，不能凭它判断 MSI-X 是否已启用。功能级 ESL 若省略真实链路训练、TLP 或 IOMMU，要注明哪些步骤由模型简化，避免把寄存器自测结果推广到未覆盖的链路。
+
+### 10.7 在 Linux 上复核这个例子
+
+先用 `lspci -Dnnk` 和 `lspci -tv` 找到目标 BDF。下列命令在本机示例中只读取标准配置字段与 sysfs 元数据，不写配置空间，也不直接访问 BAR 中的业务寄存器。
+
+```bash
+bdf=0000:55:00.0
+dev="/sys/bus/pci/devices/$bdf"
+lspci -Dnnk -s "$bdf"
+lspci -s "$bdf" -vv
+readlink -f "$dev"
+cat "$dev/current_link_speed" "$dev/current_link_width"
+cat "$dev/max_link_speed" "$dev/max_link_width"
+head -n 1 "$dev/resource"
+
+# 本机为小端 x86-64。依次查看 Command、BAR0 低 32 位和高 32 位
+od -An -tx2 -j4 -N2 "$dev/config"
+od -An -tx4 -j16 -N8 "$dev/config"
+
+# 按类型统计已分配的中断向量，计数不代表设备最多支持多少向量
+if [ -d "$dev/msi_irqs" ]; then
+    awk '{count[$1]++} END {for (type in count) print type, count[type]}' "$dev"/msi_irqs/*
+fi
+```
+
+结合 [Linux PCI sysfs 资源说明](https://docs.kernel.org/PCI/sysfs-pci.html)阅读输出。`resource` 第一行给出 BAR0 对应的主机资源区间，`config` 是 PCI 配置空间。调试前先分清这两个入口，再比较配置寄存器、业务寄存器和 DMA 请求中的地址。

@@ -6,6 +6,8 @@
 
 ### Papers
 
+- [[paper-reading-guide|文献精读指南]] — 本地检索、精读模板、跨论文对照与每周 arXiv 候选
+
 #### 模型架构
 
 - [[deepseekmoe]] — 细粒度与共享专家、路由归并、负载均衡及不同规模的专家部署
@@ -79,6 +81,9 @@
 
 ## Comparisons
 
+- [[deepseekmoe-vs-moeblaze|DeepSeekMoE 与 MoEBlaze]] — 专家切分和路由访存各自解决什么问题，怎样验证联合收益
+- [[wlb-llm-vs-pipefill|WLB-LLM 与 PipeFill]] — 区分主作业加速与气泡回收，判断应先均衡还是先填充
+- [[mas-gpt-vs-mas-orchestra|MAS-GPT 与 MAS-Orchestra]] — 统一执行模型后，对照答题准确率、调用次数与耗时
 - [[deepseek-v4-vs-mainstream-architectures]] — DeepSeek-V4 与 Dense、传统稀疏 MoE、DeepSeek-V3 的架构和工程代价对比
 - [[tp-vs-cp-sharding]] — 切参数 vs 切序列；为什么只有 CP 需要负载均衡
 - [[colwise-vs-rowwise-parallel]] — 输入输出布局、组合条件及三处不对称

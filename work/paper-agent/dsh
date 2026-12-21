@@ -1,0 +1,13 @@
+#!/bin/sh
+# Use the vault's private toolchain, not the system Node installation.
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+runtime="$base/.runtime/node_modules"
+if [ ! -x "$runtime/node-linux-x64/bin/node" ] || [ ! -f "$runtime/@deepseek-ai/dsh/lib/bin.js" ]; then
+    echo '请先按文献精读指南安装项目内的 Node 和 DeepSeek Harness。' >&2
+    exit 1
+fi
+export PATH="$runtime/node-linux-x64/bin:$PATH"
+cd "$base/../.."
+if [ "$#" -eq 0 ]; then set -- web --host 127.0.0.1 --patch "$base/openai.yml"; fi
+exec "$runtime/node-linux-x64/bin/node" "$runtime/@deepseek-ai/dsh/lib/bin.js" "$@"

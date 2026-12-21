@@ -1,0 +1,10 @@
+# Only the environment variable name belongs here. Never paste the key.
+- id: llm-pi-ai
+  config:
+    providers:
+      openai:
+        apiKeyEnv: OPENAI_API_KEY
+- id: agent-default-model
+  config:
+    provider: openai
+    model: gpt-5.4

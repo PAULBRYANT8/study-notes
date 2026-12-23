@@ -2,7 +2,7 @@
 title: 深度学习训练中的反向传播、混合精度与显存账本
 type: concept
 created: 2026-07-26
-updated: 2026-08-04
+updated: 2026-12-23
 tags: [深度学习, 数值, 反向传播, 混合精度, fp16, bf16, loss-scale, 优化器, 显存]
 sources:
   - https://docs.pytorch.org/docs/stable/notes/autograd.html
@@ -66,7 +66,7 @@ loss = z.sum()
 
 这是运行时由 tensor 运算组成的有向无环图。module 只是组织参数和 forward 的 Python 结构；同一个 module 可调用多次、分支可动态选择，真正反向依据的是本次 forward 产生的 autograd graph。
 
-PyTorch 是 reverse-mode automatic differentiation 系统，forward 同时记录产生 tensor 的操作，输出 tensor 的 `grad_fn` 是进入反向图的入口。对应文档：[Autograd mechanics](https://docs.pytorch.org/docs/stable/notes/autograd.html)。
+PyTorch 的常规 `backward()` 使用反向模式自动微分。开启梯度记录且有输入需要梯度时，可微操作的非叶子输出通常带有 `grad_fn`。在 `no_grad()` 下执行的普通运算不会建立这条反向路径。对应文档：[Autograd mechanics](https://docs.pytorch.org/docs/stable/notes/autograd.html)。
 
 ### 3. 分支处梯度相加
 
@@ -89,7 +89,7 @@ $$
 这解释了：
 
 - 一个参数在 forward 中多次使用，梯度会累加所有路径贡献。
-- 多次调用 `backward()` 而不清空 `.grad`，叶子 tensor 的梯度继续累积。
+- 对多轮前向分别调用 `backward()` 而不清空 `.grad`，叶子 tensor 的梯度会累积。同一张图的已保存中间量通常在反向后释放，重复反向可能需要在前一次调用中指定 `retain_graph=True`。
 - 梯度累积训练需要明确何时 `zero_grad`。
 
 `backward()` 累积叶子梯度的行为见 [`torch.Tensor.backward`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.backward.html)。
@@ -110,11 +110,11 @@ $$
 y.backward(gradient=v)
 ```
 
-传入的 `gradient` 就是相对于 `y` 的上游梯度，shape 要与 `y` 兼容。对应文档：[`Tensor.backward`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.backward.html)。
+传入的 `gradient` 就是相对于 `y` 的上游梯度，普通稠密张量的 shape 要与 `y` 相同，不能指望广播成所需形状。对应文档：[`Tensor.backward`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.backward.html)。
 
 ### 5. 一个 Linear + 激活的反向结构
 
-前向：
+把所有样本和位置展平为 $N$ 行，令 $x$ 为 $[N,D_{\mathrm{in}}]$，$W$ 为 $[D_{\mathrm{out}},D_{\mathrm{in}}]$。偏置按行广播，反向时沿这 $N$ 行求和。前向为
 
 $$
 z = xW^\mathsf{T} + b,\quad
@@ -167,12 +167,13 @@ PyTorch 保存 tensor 的机制见 [Saved tensors](https://docs.pytorch.org/docs
 ```python
 x = torch.randn(4, requires_grad=True)  # leaf
 y = x * 2                              # non-leaf
+y.retain_grad()                        # 要观察 y.grad，需在反向前调用
 loss = y.sum()
 loss.backward()
 ```
 
 - 叶子 `x.grad` 默认累积。
-- 非叶子 `y.grad` 默认不保留；需要时调用 `y.retain_grad()`。
+- 非叶子 `y.grad` 默认不保留。上例显式保留后，`y.grad` 的每个元素为 1，`x.grad` 的每个元素为 2。
 - `y.grad_fn` 指向产生它的反向节点。
 - `detach()` 返回与当前 autograd graph 脱离的 tensor view/handle 语义，不能用它“修复”本应存在的梯度。
 
@@ -190,15 +191,13 @@ autograd 可能保存某 tensor 供 backward 使用。若之后原地修改，�
 
 ### 1. 链上反复相乘
 
-深层网络的梯度包含多个局部 Jacobian 的乘积：
+对单链 $x_i=f_i(x_{i-1})$，记 $J_i=\partial x_i/\partial x_{i-1}$，形状为 $[d_i,d_{i-1}]$。把损失梯度写成列向量，反向传播对应的行向量乘法为
 
 $$
-\frac{\partial L}{\partial x_0}
-=
-\frac{\partial L}{\partial x_n}
-\prod_{i=1}^{n}
-\frac{\partial x_i}{\partial x_{i-1}}
+(\nabla_{x_0}L)^\mathsf{T}=(\nabla_{x_n}L)^\mathsf{T}J_nJ_{n-1}\cdots J_1
 $$
+
+最先作用于上游梯度的是最后一层的 $J_n$。矩阵相乘通常不能交换顺序。
 
 若乘数的典型尺度长期小于 1，梯度趋向消失；大于 1，趋向爆炸。实际网络是矩阵乘积，其谱性质、归一化、残差、初始化和激活共同决定传播。
 
@@ -273,7 +272,7 @@ bf16：
 fp16：
 
 - fraction 更多，所以在数值范围允许时比 bf16 有更细的相对精度。
-- 指数范围窄，65504 以上溢出，微小 normal/subnormal 也更容易下溢。
+- 指数范围窄，最大有限值为 65504。按最近值舍入、中点取偶时，65505 仍舍入为 65504，65520 才舍入为正无穷。很小的数也更容易下溢。
 
 结论不是“bf16 总比 fp16 准”，而是：
 
@@ -305,7 +304,7 @@ normal 数使用隐含前导 1。指数到最小后，subnormal 用逐渐减小�
 
 以下两种失败不同：
 
-- **overflow**：绝对值超过最大有限值，常变成 `inf`。
+- **overflow**：假设指数范围无限，先按目标精度舍入，若舍入结果的绝对值超过该格式的最大有限值，就发生上溢。按最近值舍入时，结果为带符号的无穷大。
 - **rounding/quantization**：值仍在范围内，但低位被舍掉。
 
 bf16 能避免很多 fp16 overflow，却可能因精度更粗让小更新量加不到大权重上：
@@ -370,7 +369,7 @@ model.half()
 input = input.half()
 ```
 
-这种纯半精度转换会让 norm、loss、reduction、参数更新等敏感路径也进入低精度，且未自动提供 loss scaling 和算子白/黑名单策略。它可用于特定推理或受控实验，不等于 AMP 训练。
+`model.half()` 会原地转换模块中的浮点参数与缓冲区，`input.half()` 会转换输入。这样可能让敏感路径也使用低精度，但实际累加精度由算子实现决定，外部 loss 函数也不会自动改写。手工转换本身不提供 loss scaling。它可用于特定推理或受控实验，不等于 AMP 训练。
 
 ---
 
@@ -568,7 +567,7 @@ $$
 - 通信 bucket。
 - fused kernel 临时 buffer。
 - CUDA/NPU context 与库工作区。
-- 数据输入和 host pinned memory。
+- 设备上的输入数据。host pinned memory 占用主机内存，应另算。
 
 ### 6. activation 为什么常是训练显存大头
 
@@ -644,25 +643,33 @@ tensor active/allocated memory
 
 ```python
 def summarize(name, tensor):
-    value = tensor.detach().float()
+    value = tensor.detach()
+    if value.numel() == 0:
+        print(name, "shape=", tuple(value.shape), "empty")
+        return
     finite = torch.isfinite(value)
+    magnitudes = value[finite].abs()
+    if magnitudes.dtype in (torch.float16, torch.bfloat16):
+        magnitudes = magnitudes.float()
     print(
         name,
         "shape=", tuple(value.shape),
         "finite=", finite.float().mean().item(),
-        "max_abs=", value.abs().max().item(),
-        "mean_abs=", value.abs().mean().item(),
+        "max_abs_finite=", magnitudes.max().item() if magnitudes.numel() else None,
+        "mean_abs_finite=", magnitudes.mean().item() if magnitudes.numel() else None,
     )
 ```
 
-在 NPU 上调用 `.item()` 会同步设备；排障时可接受，性能测量时应移除。若 tensor 很大，采样或在设备上归约后只取少量标量。
+这里统计浮点激活或梯度，先在原 dtype 下判断有限性，再只对有限值统计幅度。布尔索引和读取设备标量的 `.item()` 都可能引发同步。排障时可接受，性能测量时应移除。若 tensor 很大，采样或在设备上归约后只取少量标量。
 
-### 5. 第一处 `nan` 的常见来源
+### 5. 第一处非有限值的常见来源
 
-- `log(x)` 的 `x <= 0`。
+以下按实浮点张量的常见行为区分首次异常和后续传播。
+
+- 负数取对数产生 NaN，零取对数产生负无穷。
 - `sqrt(x)` 的 `x < 0`。
-- 除零或极小分母。
-- `exp(x)` 溢出。
+- 零除以零产生 NaN，非零有限数除以零产生带符号的无穷。极小分母可能使商溢出。
+- `exp(x)` 溢出通常先得到正无穷，后续运算才可能产生 NaN。
 - `inf - inf`。
 - `0 * inf`。
 - softmax/logsumexp 未稳定化。
@@ -672,7 +679,7 @@ def summarize(name, tensor):
 
 ### 6. 看分布，不只看最大误差
 
-最大误差可能由参考值接近 0 的单个元素主导。至少同时看：
+最大相对误差可能由参考值接近 0 的单个元素主导。至少同时看：
 
 - max/mean absolute error。
 - max/median/高分位 relative error。
@@ -788,4 +795,4 @@ def summarize(name, tensor):
 
 ## 相关
 
-[[npu-training-adaptation-learning-path]] · [[floating-point-error-analysis]] · [[npu-precision-debugging]] · [[linux-debugging-for-npu-adaptation]] · [[cpp-reading-for-pytorch-backends]] · [[python-advanced-mechanisms-for-pytorch]] · [[zero-and-fsdp]]
+[[npu-training-adaptation-learning-path]] · [[floating-point-error-analysis]] · [[npu-precision-debugging]] · [[linux-debugging-for-npu-adaptation]] · [[cpp-reading-for-pytorch-backends]] · [[python-advanced-mechanisms-for-pytorch]] · [[dp-fsdp-zero-ep-parallelism|ZeRO 与 FSDP]]

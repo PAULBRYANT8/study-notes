@@ -2,10 +2,10 @@
 
 构建把 C 源码变成可执行文件，运行则启动已经生成的程序。这个示例用同一个加法程序演示手动构建、CMake 构建和直接运行。
 
-本例在 Linux 终端操作，需要 C 编译器（`cc`）、CMake 3.16 或更新版本，以及 Make。先进入示例目录。
+本例在 Linux 终端操作，需要 C 编译器（`cc`）、CMake 3.16 或更新版本，以及 Make。从仓库根目录进入示例目录。
 
 ```bash
-cd "/home/zhangwei/文档/study-notes/work/example/cmake-build-vs-run"
+cd work/example/cmake-build-vs-run
 ```
 
 - `main.c` 提供程序入口 `main()` 并调用 `add(2, 3)`。
@@ -60,6 +60,8 @@ flowchart TD
 3. 第三条命令启动这个可执行文件，也输出 `5`。
 
 IDE 若选中了项目的 `app` 目标，可以把构建和启动串成一次点击。编译命令里的源文件列表由项目配置提供。相关规则见 [CMake 命令行手册](https://cmake.org/cmake/help/latest/manual/cmake.1.html)。
+
+仓库的 [VS Code 调试配置](../../../.vscode/launch.json) 中，C/C++ Runner 默认启动 `build/Debug/outDebug`。上面两种构建方式分别生成 `build/app-direct` 和 `build/cmake/app`。要调试刚构建的程序，先确认所选配置的 `program` 指向对应的可执行文件。
 
 ## 3. 修改源码后直接运行
 

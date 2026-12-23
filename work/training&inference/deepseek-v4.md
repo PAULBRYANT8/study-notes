@@ -4,6 +4,8 @@
 
 模型整体架构、执行流程、PP/TP/CP/EP 组合以及与其他模型的比较见：[[deepseek-v4-architecture-and-execution]]、[[deepseek-v4-vs-mainstream-architectures]]。
 
+> **版本说明（2026-12-23 核对）**　下文的“当前实现”指问答当时的 converter 路径。可对照 torchtitan-npu 提交 `bbd6599` 下的 `torchtitan_npu/converters/kernels/{moe_dispatch,gmm,swiglu_group}.py`、`models/common/moe.py` 和 `models/deepseek_v4/moe.py`。文中的两次 GMM、`[R,1]` 权重及 `experts[0]` 编译逻辑均有版本前提。后续提交 `9af7bc0` 的 `torchtitan_npu/override/common/swiglu_group/ascendc.py` 分别对 `w1`、`w3`、`w2` 做三次 grouped matmul，`override/common/token_dispatcher.py` 仅在 `absorb_router_scores=True` 时向专家传入分数，关闭时在合并处加权。不能据此把旧版 profiling 特征套用到所有实现。
+
 ## 问题索引
 
 - [[#^q001-router|Q001：Router 为每个 token 选择若干专家，并产生 routed score。这其中的 Router 指的是什么，请详细说明一下]]
@@ -107,6 +109,8 @@ $$
 2. 连续加权：用 routed score 决定选中专家结果的相对贡献。
 
 不同实现可能会在 Top-K 之后重新归一化选中的分数，也可能采用 Sigmoid 等其他打分形式。因此上述公式用于说明通用机制，不等同于对 DeepSeek-V4 所有实现细节的断言。
+
+[DeepSeek-V4-Flash 的官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json)和[参考代码 `Gate.forward`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py)使用 $s_{i,t}=\sqrt{\operatorname{softplus}(z_{i,t})}$。前 3 层按 `tid2eid[input_ids]` 查表取专家集合 $I_t$，后续层按 $s_{i,t}+b_i$ 取 Top-6。两者均用未加偏置的分数计算选中专家的权重 $g_{i,t}=1.5s_{i,t}/\sum_{j\in I_t}s_{j,t}$。同一层中，相同 token ID 的 hash 专家编号固定，权重仍可随上下文变化。
 
 #### 4. 一个数字示例
 
@@ -258,9 +262,9 @@ MoE 训练通常增加专家级或设备级负载均衡约束，鼓励 Router �
 
 ### 相关笔记
 
-- [[swiglu-group-接入复盘#2. 背景：融合的到底是哪一段|路由专家与共享专家]]
-- [[swiglu-group-接入复盘#3.2 npu_gmm：为路由专家提供 activation 注入点|两次 GMM 之间的融合点]]
-- [[swiglu-group-接入复盘#4.1 Python 入口|weight 为什么是 routed score]]
+- [[swiglu-group-接入复盘#2.2 职责表|路由专家与共享专家]]
+- [[swiglu-group-接入复盘#3.4 DeepSeek-V4 当前专用路径|两次 GMM 之间的融合点]]
+- [[swiglu-group-接入复盘#6.1 当前 Python 入口|weight 为什么是 routed score]]
 
 [[#问题索引|返回问题索引]]
 
@@ -281,7 +285,7 @@ MoE 训练通常增加专家级或设备级负载均衡约束，鼓励 Router �
 
 > 所有 `NpuGroupedExperts` 是否真的都使用同一种 activation？如果不是，为什么可以拿 `experts[0]` 代表全部层？
 
-当前 DeepSeek-V4 的前三层虽然使用 hash routing，但差异发生在“Router 怎么选专家”，不是“专家内部怎么执行 SwiGLU”。因此，**当前支持配置下共享一份 activation 编译结果是合理的**。
+公开 Flash/Pro 配置的前三层虽然使用 hash routing，但差异发生在“Router 怎么选专家”，不是“专家内部怎么执行 SwiGLU”。因此，**当前支持配置下共享一份 activation 编译结果是合理的**。
 
 不过，当前代码没有检查“所有 activation 相同”这个前提。如果未来部分层使用原生 activation、部分层使用 `SwigluGroup`，代码就可能拿第一层的实现静默覆盖其他层。因此，这条评审属于合理的健壮性和可维护性意见。
 
@@ -428,7 +432,7 @@ token A -> expert 0、expert 2
 两种路由的差别是：
 
 ```text
-普通层：根据 router score 的 top-k 选择专家
+普通层：对可选偏置校正后的 router score 做 top-k 选择专家
 hash 层：根据 token ID 查表选择专家
 ```
 
@@ -599,7 +603,7 @@ compiled_native = compile(_expert_activation)
 
 没有包含 activation identity 或稳定的 `activation_kind`。
 
-现有单元测试验证的是：
+提交 `bbd6599` 的 `tests/unit_tests/models/test_deepseek_v4_gmm_compile.py` 验证的是：
 
 ```text
 两个容器都使用 F
@@ -708,12 +712,12 @@ F、F、F、G -> 校验失败 -> 明确报错，不静默覆盖
 共享专家和路由专家不是重复计算同一套参数，而是两组参数独立、输出相加的 FFN 分支：
 
 $$
-y(x)=F_{shared}(x)+\sum_{i\in\operatorname{TopK}(x)}g_i(x)F_i(x)
+y_t=F_{\mathrm{shared}}(x_t)+\sum_{i\in I_t}g_{i,t}F_i(x_t)
 $$
 
 - 共享专家提供所有 token 都需要的公共底座；
 - 路由专家根据 token 和上下文提供专门化增量；
-- Router 产生的 $g_i(x)$ 决定各路由专家对当前 token 的贡献。
+- Router 产生的 $g_{i,t}$ 决定各路由专家对当前 token 的贡献。集合 $I_t$ 可由 hash 查表或动态 Top-K 得到。
 
 因此整体思想是：
 
@@ -721,33 +725,27 @@ $$
 
 #### 2. 共享专家算完 FFN，为什么还不够
 
-共享专家计算的是自己的参数：
+以下采用列向量约定，$x\in\mathbb{R}^d$，$W_1,W_3\in\mathbb{R}^{h\times d}$，$W_2\in\mathbb{R}^{d\times h}$，省略可选的 gate/up 限幅。共享专家使用自己的参数：
 
 $$
-F_{shared}(x)=W_{2,s}\left(\operatorname{SiLU}(xW_{1,s})\odot xW_{3,s}\right)
+F_{\mathrm{shared}}(x)=W_{2,s}\left(\operatorname{SiLU}(W_{1,s}x)\odot (W_{3,s}x)\right)
 $$
 
 路由专家计算的是另一套独立参数：
 
 $$
-F_i(x)=W_{2,i}\left(\operatorname{SiLU}(xW_{1,i})\odot xW_{3,i}\right)
+F_i(x)=W_{2,i}\left(\operatorname{SiLU}(W_{1,i}x)\odot (W_{3,i}x)\right)
 $$
 
-即使两条路径都有完整的 SwiGLU FFN，也有：
-
-$$
-W_{1,s}\neq W_{1,i},\qquad W_{2,s}\neq W_{2,i},\qquad W_{3,s}\neq W_{3,i}
-$$
-
-相同的算子结构不代表相同的知识。共享专家只完成了一套公共参数的变换，并没有执行所有路由专家学习到的专业能力。
+两条路径的权重是独立参数，即便形状一致也不要求共享数值。共享专家只完成自身参数的变换。
 
 路由路径中的 `w13` 通常只是：
 
 $$
-W_{13}=\operatorname{concat}(W_1,W_3)
+W_{13}=\begin{bmatrix}W_1\\W_3\end{bmatrix}\in\mathbb{R}^{2h\times d}
 $$
 
-它将 `w1` 和 `w3` 合并成一次 GMM，再切分为 gate 和 up 两部分。这是参数布局和算子融合方式，不是与共享专家不同的神经网络原理。
+旧版 GMM 路径将 `w1` 和 `w3` 合并成一次 GMM，再切分为 gate 和 up 两部分。这是参数布局和算子融合方式，不是与共享专家不同的神经网络原理。
 
 #### 3. 两条路径如何配合
 
@@ -763,7 +761,7 @@ token hidden states ─────┤                                      ├�
 在当前 DeepSeek-V4 接入语境中：
 
 1. 共享分支不经过 Router，所有 token 都执行同一套共享 FFN；
-2. Router 为每个 token 选择 Top-K 路由专家并产生 routed score；
+2. Router 通过查表或动态 Top-K 选择路由专家，并产生 routed score；
 3. dispatch 将 token 复制、重排为对应的 token—专家 routed rows；
 4. 路由专家通过 `w13 → SwiGLU × score → w2` 计算专业增量；
 5. combine 恢复 token 顺序，再与共享专家输出相加。
@@ -775,10 +773,10 @@ token hidden states ─────┤                                      ├�
 | 方案 | 主要问题 |
 |---|---|
 | 只有共享专家 | 退化为稠密 FFN，所有知识都压缩进同一套参数，无法利用大型稀疏专家池 |
-| 只有路由专家 | 每个专家都要重复学习语法、常见词义等公共知识，专家参数冗余，路由错误时也缺少稳定底座 |
+| 只有路由专家 | 多个专家可能重复学习语法、常见词义等公共知识，产生冗余，路由错误时也缺少稳定底座 |
 | 共享 + 路由专家 | 共享专家学习公共能力，路由专家集中学习差异化能力，在激活少量参数的同时扩大模型总容量 |
 
-这种拆分主要带来四个作用：
+这种拆分有以下设计目标，具体分工和收益需要实验验证：
 
 1. **减少知识冗余**：公共知识不必在多个路由专家中重复保存；
 2. **提高专家专门化**：路由专家可以更多地学习代码、数学或特定语境中的增量特征；
@@ -797,7 +795,7 @@ $$
 
 #### 6. 一句话总结
 
-> 共享专家虽然完整计算了自己的一套 `w1/w3/w2`，但只负责公共基础能力；路由专家使用另一套独立参数，为每个 token 添加动态选择的专业增量。两者相加，才能同时获得稳定的通用能力、大规模稀疏参数容量和更强的专家专门化。
+> 共享专家对所有 token 执行同一套 `w1/w3/w2`，路由专家按选择结果执行独立参数的变换。两者相加，设计目标是减少重复学习并鼓励专家分工。
 
 ### 相关问题
 
@@ -830,13 +828,13 @@ $$
 
 设：
 
-- (T)：当前 rank 上进入 MoE 层的 token 数；
-- (K)：Router 的 Top-K；
-- (R)：当前 rank 实际收到并处理的 routed rows 数；
-- (H)：单个路由专家的中间维度；
-- (H_s)：共享专家合并后的中间维度。
+- $T$：当前 rank 上进入 MoE 层的 token 数；
+- $K$：Router 的 Top-K；
+- $R$：当前 rank 实际收到并处理的 routed rows 数；
+- $H$：单个路由专家的中间维度；
+- $H_s$：共享专家合并后的中间维度。
 
-路由专家的典型 profiling 链路是：
+在没有 EP、丢弃或补齐时，$R=TK$。启用 EP 后，本 rank 接收的行数取决于实际分发。下图对应 `bbd6599` 的融合路径。
 
 ```text
 Router
@@ -879,7 +877,7 @@ MatMul / Linear                         # w2
 | 观察项 | 路由专家 | 共享专家 |
 |---|---|---|
 | 处理对象 | 每个 token 的 Top-K 路由分支 | 当前 rank 上的全部 token |
-| 激活输入行数 | (R)，随路由和 EP 收发变化 | (T)，通常相对固定 |
+| 激活输入行数 | $R$，随路由和 EP 收发变化 | $T$，通常相对固定 |
 | 权重布局 | 多个专家打包的三维 `w13/w2` | 普通二维 `w1/w3/w2` |
 | 矩阵乘法 | 两次 Grouped MatMul | 三次普通 MatMul/Linear，`w1` 和 `w3` 各一次 |
 | routed score | 有；融合时作为 `weight=[R,1]` | 没有，`weight=None` |
@@ -929,7 +927,7 @@ torch.ops.cann_ops_nn.swiglu_group.default(...)
 1. 在 `trace_view.json` 中先定位 `npu_moe_token_permute`；
 2. 沿时间线向后查看，找到相邻的两次 Grouped MatMul；
 3. 两次 GMM 中间的激活属于路由专家；
-4. 检查其输入行数是否为 (R)，以及是否存在 `[R,1]` 的 score/weight；
+4. 检查其输入行数是否为 $R$，以及是否存在 `[R,1]` 的 score/weight；
 5. 再定位后面的 `w1/w3` 普通 MatMul、Concat、激活和 `w2` MatMul，这一段属于共享专家；
 6. 在反向阶段，用 `GroupedMatMul` 梯度、路由重排反向和 EP 通信识别路由分支，用普通 MatMul 梯度识别共享分支。
 

@@ -2,18 +2,31 @@
 title: micro_pipeline_tp（async TP）
 type: entity
 created: 2026-07-26
-updated: 2026-11-06
+updated: 2026-12-23
 tags: [pytorch, tensor-parallel, inductor, 通信重叠, symm-mem]
-sources: ["[[2026-07-26-pytorch-tp-source]]"]
+sources:
+  - "[[2026-12-23-pytorch-distributed-source]]"
+  - "[[2026-07-26-pytorch-tp-source]]"
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/config.py#L1581
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/post_grad.py#L542-L543
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L75-L104
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L270-L278
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L312-L321
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L591-L596
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L825-L899
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L941-L964
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L1084-L1153
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L1198-L1206
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/fx_passes/micro_pipeline_tp.py#L1318-L1388
 ---
 
-`micro_pipeline_tp_pass` 是 inductor 的一个 post-grad FX pass，把 TP 产生的 **集合通信 + matmul** 融合成一个算子，让通信按 micro-batch 切成小块与计算流水重叠。俗称 async TP。
+`micro_pipeline_tp_pass` 是 Inductor 的 post-grad FX 优化，用融合算子替换符合条件的集合通信与矩阵乘，尝试按块重叠通信和计算，常称为 async TP。
 
-位置：`torch/_inductor/fx_passes/micro_pipeline_tp.py`（1326 行），调用点 `_inductor/fx_passes/post_grad.py:270`。
+PyTorch `2.17.0a0`（`1b239e6a4a8`）的入口位于 `torch/_inductor/fx_passes/micro_pipeline_tp.py:1376-1388`，调用点为 `torch/_inductor/fx_passes/post_grad.py:542-543`。
 
 ## 解决什么问题
 
-[[tensor-parallel]] 的通信在关键路径上：`all_gather` 必须全部完成才能开始 matmul，`matmul` 必须全部完成才能 `reduce_scatter`。这段时间 GPU 的计算单元是闲的。
+在 [[tensor-parallel]] 未分块且串行执行的路径上，`all_gather` 必须全部完成才能开始 matmul，`matmul` 必须全部完成才能 `reduce_scatter`。当没有其他独立计算可调度时，这些依赖可能让计算单元等待。
 
 async TP 可将匹配模式拆成流水：先 all_gather 第一块 → 边算第一块的 matmul 边 gather 第二块 → 以此类推。它有机会重叠通信与计算，但实际隐藏比例需测量。
 
@@ -24,49 +37,41 @@ async TP 可将匹配模式拆成流水：先 all_gather 第一块 → 边算第
 | `all_gather` → `matmul` | `torch.ops.symm_mem.fused_all_gather_matmul` |
 | `matmul` → `reduce_scatter` | `torch.ops.symm_mem.fused_matmul_reduce_scatter` |
 
-fp8 有对应的 scaled 变体：`fused_all_gather_scaled_matmul`、`fused_scaled_matmul_reduce_scatter`。
+匹配 `aten._scaled_mm.default` 时有对应的 scaled 变体，分别是 `fused_all_gather_scaled_matmul`、`fused_scaled_matmul_reduce_scatter`。
 
-对应到 TP plan 里就是：`all_gather → matmul` 是 [[colwise-parallel]] 前面那次 gather，`matmul → reduce_scatter` 是 [[rowwise-parallel]] 输出改 `Shard` 时那次 scatter（[[sequence-parallel]] 的典型配置）。
+例如 [[sequence-parallel]] 分片激活进入需要复制输入的 [[colwise-parallel]] 前，可能出现第一种模式。[[rowwise-parallel]] 把部分和转成序列分片时可能出现第二种模式。是否融合取决于编译后的图，模块名称本身不足以判断。
 
 ## 入口逻辑
 
-```python
-def micro_pipeline_tp_pass(graph):
-    all_gathers = find_all_gather_patterns(graph)
-    reduce_scatters = find_reduce_scatter_patterns(graph)
+内部开关 `torch._inductor.config._micro_pipeline_tp` 默认为 `False`（`config.py:1581`）。打开后，post-grad 阶段按以下顺序工作。
 
-    if config.reorder_for_compute_comm_overlap:
-        unexposed_collectives = _get_unexposed_collectives(graph)
-        # 已经能被简单重叠掩盖的集合通信，排除掉
-        ...
-
-    for all_gather in all_gathers:
-        fuse_all_gather_matmul(all_gather)
-    for reduce_scatter in reduce_scatters:
-        fuse_matmul_reduce_scatter(reduce_scatter)
+```text
+micro_pipeline_tp_pass(graph)
+  ├─ _get_micro_pipeline_tp_patterns(graph)
+  │    ├─ find_all_gather_patterns / find_reduce_scatter_patterns
+  │    └─ 若开启简单重排，过滤预计能被独立计算覆盖的通信
+  ├─ 两组候选都为空时记录 warning
+  ├─ 对每个 all-gather 候选调用 fuse_all_gather_matmul
+  └─ 对每个 reduce-scatter 候选调用 fuse_matmul_reduce_scatter
 ```
 
-**优先级设计值得注意**：如果 `reorder_for_compute_comm_overlap` 已经开启，那些靠简单重排就能藏起来的集合通信会被**排除**在 async TP 之外。注释说明理由——简单重叠没有分解开销，能用就优先用，async TP 是兜底手段。
+`reorder_for_compute_comm_overlap` 开启时，`_get_unexposed_collectives` 用启发式估计简单重排能掩盖哪些通信。当前只把 `aten.mm.default` 视为计算密集型候选，每个可重叠的矩阵乘最多匹配一次通信。这里没有测量实际运行时间。
 
-找不到任何可融合模式时会 `log.warning`，这是排查"开了 async TP 但没提速"的第一个信号。
+## 哪些候选会被跳过
 
-## 启用条件
+- **通信配置。** 匹配阶段会跳过带有非 `None` 的单次集合通信 `config` 的节点，融合算子无法传递该配置。
+- **进程组。** 两条融合路径都要求 `is_symm_mem_enabled_for_group(group_name)` 为真。检查位于第 941 行和第 1198 行，未启用时直接返回。
+- **all-gather 的消费者。** 合格的矩阵乘须同类，其他操作数不能依赖本次聚合结果。沿末维聚合时，本地末维长度小于 1024、存在额外消费者或采用 scaled matmul 都会阻止融合。该阈值不适用于所有聚合轴。
+- **reduce-scatter 的生产者。** 若待分散的输入还有匹配子图外的其他消费者，或矩阵乘的参数依赖本次等待结果，就跳过融合。沿末维分散时不支持 scaled matmul。
+- **缩放方式。** `_scaled_mm` 要求 `scale_result=None`，并要求 A、B 同为 `TensorWise` 或同为 `RowWise`。多个 scaled matmul 共用一次 all-gather 时，还要共用同一个 A 缩放节点和相同的缩放类型。
 
-**默认关闭**：`torch._inductor.config._micro_pipeline_tp = False`（`config.py:1231`）。下划线前缀说明还是内部配置。
+符合条件后，pass 可根据张量元数据插入 `force_stride_order` 调整布局。all-gather 路径只在聚合轴不是末维且存在 `val` 元数据时插入该操作。
 
-运行时还要求：
+## 如何解读候选为空的日志
 
-- **Symmetric Memory 对该进程组可用**（`is_symm_mem_enabled_for_group`），否则跳过融合。这是硬约束——融合算子依赖 symm mem 做跨卡直访
-- 输入张量需要 restride（`restride_A_shard_for_fused_all_gather_matmul` / `restride_A_for_fused_matmul_reduce_scatter`），pass 会自动插入
-- `fused_matmul_reduce_scatter` **不返回 matmul 的中间结果**，所以 matmul 结果有多个 consumer 时会放弃融合并打日志
+两组列表在模式查找和可选过滤后同时为空才触发入口 warning。列表非空也可能在进程组或矩阵乘检查中被跳过，此时不会触发这条 warning。新版 reduce-scatter 找不到合格生产者时用 `log.debug` 记录。验证时可查看优化后的图里是否有目标 `symm_mem` 算子，再用目标设备上的时间线核对重叠与收益。
 
 ## 相关
 
 - 被优化的对象：[[tp-module-sharding]] 里布局衔接处产生的通信
 - 通信从哪来：[[dtensor-placement]]
-
-## 如何解读候选为空的日志
-
-[[2026-07-26-pytorch-tp-source]] 的 pass 入口先查找 all-gather 与 reduce-scatter 模式；开启普通计算通信重排时，会进一步过滤可由简单重叠覆盖的候选。过滤后两个列表都为空才记录 warning。因此，warning 既可能对应未匹配到候选，也可能对应候选被过滤；它不是融合失败原因的完整诊断。
-
-反过来，存在候选也只表示随后调用了融合函数，能否真正融合还取决于函数内部的检查。摘录只列出 scaled 算子名称，未给出完整 dtype 和硬件限制；具体支持、重叠率与加速效果需核对对应实现并在目标环境实测。

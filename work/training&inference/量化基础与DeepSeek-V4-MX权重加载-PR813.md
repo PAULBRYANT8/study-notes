@@ -121,7 +121,7 @@ sign 决定正负；exponent 决定量级；fraction 决定同一量级内能区
 
 「指数位多」主要有利于表示很大和很小的量级；「小数位多」主要有利于区分邻近数值。两者不是同一个指标。
 
-例如，在 1 附近：FP32 相邻数的间隔为 `2^-23`；FP16 为 `2^-10 ≈ 0.0009765625`；BF16 为 `2^-7 = 0.0078125`。这些间隔只针对相应量级，不是全数轴统一的步长。
+例如，从 1 到下一个更大的可表示数，FP32 的间隔为 $2^{-23}$，FP16 为 $2^{-10}=0.0009765625$，BF16 为 $2^{-7}=0.0078125$。向下看，1 到前一个可表示数的间隔分别只有上述值的一半。
 
 因此，BF16 不是「FP16 的每一方面都更精确」。它以较少的小数位换取了较大的指数范围。
 
@@ -436,7 +436,7 @@ $$
 | 128 | 2 |
 | 129 | 4 |
 
-因此字节 `128` 不表示把权重乘以 128，而是乘以 2。`u=255` 有 NaN 等特殊值语义，不能按普通有限 scale 处理。入门例子只使用表中的普通值。
+因此字节 `128` 不表示把权重乘以 128，而是乘以 2。根据 [OCP MX v1.0 第 5.4.1 节](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)，`u=255` 表示 NaN，`u=0` 表示 $2^{-127}$。E8M0 没有零值编码。入门例子只使用表中的普通值。
 
 E8M0 不是「8 个指数位，再加一个符号位」。这里 scale 使用 8 bit 编码，普通 scale 为正的 2 的整数次幂。仓内参考解码也使用 `exp2(scale-127)`，见 [MX 参考反量化源码][mx-reference]。
 
@@ -509,7 +509,7 @@ FP4 最后一维的一项是一个包含两个编码的字节，所以最后一�
 
 ### 11.3 分片偏移也要换算
 
-如果一个 FP4 分片从存储列 16 开始，其逻辑起点为第 32 个元素。如果只修改 shape、不修改分片偏移，分布式加载器会把数据写到错误的位置。
+如果一个 FP4 分片从存储列 16 开始，其逻辑起点为列索引 32（从 0 计数，即第 33 个元素）。如果只修改 shape、不修改分片偏移，分布式加载器会把数据写到错误的位置。
 
 反过来，如果请求从逻辑列 7 开始，它落在一个字节的第二个半字节。文件读取无法从「半个字节地址」开始，需要读出包含它的字节，解码后丢弃前面的元素。
 
@@ -600,7 +600,7 @@ key 以 .weight 结尾，dtype=uint8          → MXFP4 候选
 
 对找到的 scale，校验 dtype 为 `uint8` 或 `float8_e8m0fnu`，形状为权重前缀维度加上 `ceil(逻辑列数/32)`。
 
-若没有 `.scale`，但存在对应的 `.weight_scale_inv`，该权重被留给 block-FP8 路径。若同时发现 MX 权重和 block-FP8 的 scale key，则明确报错。
+若没有 `.scale`，但存在对应的 `.weight_scale_inv`，该权重被留给 block-FP8 路径。若两个配套 key 都不存在，候选权重会触发缺失 scale 的异常，不能当作普通 `uint8` buffer 放行。若同时发现 MX 权重和 block-FP8 的 scale key，则明确报错。
 
 这是一套固定格式适配。dtype 推断是过渡方案，源码留有 TODO：未来应从 checkpoint 的量化配置确定格式。不能把任意 UINT8 权重都视为受支持的 MXFP4。
 
@@ -672,7 +672,7 @@ MX 块包含 32 个元素，但当前 NPU 调用要求 scale 成对整理，因�
 解码后裁掉前 7 列，保留 89 列
 ```
 
-为什么不能只改为读取第 `7//2=3` 个字节？因为还必须知道这个字节对应哪个 scale，以及原请求处于解码结果中的什么位置。对齐读取使这些关系明确。
+为什么不能只从字节索引 `7//2=3`（第 4 个字节）读起？因为还必须知道这个字节对应哪个 scale，以及原请求处于解码结果中的什么位置。对齐读取使这些关系明确。
 
 真实 DCP plan 可能按已有 chunk 将大请求进一步拆成多个 ReadItem，上面的计算说明单个覆盖区域的原则；不能把它当作任意分片布局下唯一的一次文件读取。
 
@@ -686,7 +686,7 @@ weight-1：存储列 [16:32] → 逻辑列 [32:64]
 weight-2：存储列 [32:48] → 逻辑列 [64:96]
 ```
 
-scale 又可以分成两个文件，一个保存第 0 个 scale，另一个保存第 1、2 个 scale。reader 根据每个 tensor 的 metadata 查询与所需区域相交的 chunk，再把数据复制到正确位置。
+scale 又可以分成两个文件，一个保存索引 0 的 scale，另一个保存索引 1、2 的 scale。reader 根据每个 tensor 的 metadata 查询与所需区域相交的 chunk，再把数据复制到正确位置。
 
 当前 `_read_tensor_region()` 会检查计划读取的元素数是否与目标区域相符，发现数量不完整时抛错。这是实现中的完整性检查，不能扩展理解成它已经验证了任意畸形分片的全部空间覆盖性质。
 
@@ -871,7 +871,7 @@ $$
 \text{MSE}=\frac{1}{n}\sum_i(\hat{x}_i-x_i)^2
 $$
 
-相对误差常写为 `|x̂-x|/max(|x|,epsilon)`，但原值接近零时要特别解释。不能只报一个最大相对误差，就断言模型质量好坏。
+逐元素相对误差常写为 $|\hat{x}-x|/\max(|x|,\varepsilon)$（$\varepsilon>0$），但原值接近零时要特别解释。不能只报一个最大相对误差，就断言模型质量好坏。
 
 还应检查 NaN/Inf、误差集中在哪些层，以及模型实际任务的 loss、质量指标和收敛行为。几个小 tensor 完全一致，也不能证明所有形状与分布式组合正确。
 
@@ -975,7 +975,7 @@ print("切片长度和首项:", len(requested), requested[0])
 
 最后看 `_read_data_npu()` 的 stream、event 和 keepalive。这部分解决的是执行顺序和 buffer 生命周期，理解它之前不必先掌握全部 NPU 异步细节。
 
-有了这条加载链，再去读 [训练量化 converter][quant-converter]，就容易区分「读取已经量化的权重」和「为模型安装训练时量化策略」。相邻笔记 [TorchTitan-NPU 动态量化与模型配置树梳理](TorchTitan-NPU-动态量化与模型配置树梳理.md) 可以作为后续阅读，但其中代码基线早于本文，应按各自记录的版本理解。
+有了这条加载链，再去读 [训练量化 converter][quant-converter]，就容易区分「读取已经量化的权重」和「为模型安装训练时量化策略」。相邻笔记 [[TorchTitan-NPU-动态量化与模型配置树梳理|TorchTitan-NPU 动态量化与模型配置树梳理]] 可以作为后续阅读，但其中代码基线早于本文，应按各自记录的版本理解。
 
 ## 20. 自测：能否把关键概念用自己的话说清楚
 
@@ -1021,12 +1021,12 @@ print("切片长度和首项:", len(requested), requested[0])
 
 外部工作流页面用于理解通用概念；本仓的实际支持范围以固定代码、配置和真实 NPU 验证为准。
 
-[v4-adapter]: ../../../下载/NPU/2026_05/torchtitan-npu/torchtitan_npu/models/deepseek_v4/state_dict_adapter.py
-[mx-reader]: ../../../下载/NPU/2026_05/torchtitan-npu/torchtitan_npu/extensions/mx_storage_reader/hf_storage.py
-[mx-backend]: ../../../下载/NPU/2026_05/torchtitan-npu/torchtitan_npu/extensions/mx_storage_reader/mx_dequant_backend.py
-[mx-reference]: ../../../下载/NPU/2026_05/torchtitan-npu/experiments/torchao-npu/torchao_npu/quantization/quant_primitives/mx.py
-[cpu-tests]: ../../../下载/NPU/2026_05/torchtitan-npu/tests/unit_tests/extensions/mx_storage_reader/test_mx_loader.py
-[npu-tests]: ../../../下载/NPU/2026_05/torchtitan-npu/tests/smoke_tests/checkpoint/test_mx_loading.py
-[a5-launcher]: ../../../下载/NPU/2026_05/torchtitan-npu/examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a5.sh
-[common-launcher]: ../../../下载/NPU/2026_05/torchtitan-npu/examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a3.sh
-[quant-converter]: ../../../下载/NPU/2026_05/torchtitan-npu/interfaces/torchao_converter.py
+[v4-adapter]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/torchtitan_npu/models/deepseek_v4/state_dict_adapter.py
+[mx-reader]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/torchtitan_npu/extensions/mx_storage_reader/hf_storage.py
+[mx-backend]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/torchtitan_npu/extensions/mx_storage_reader/mx_dequant_backend.py
+[mx-reference]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/experiments/torchao-npu/torchao_npu/quantization/quant_primitives/mx.py
+[cpu-tests]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/tests/unit_tests/extensions/mx_storage_reader/test_mx_loader.py
+[npu-tests]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/tests/smoke_tests/checkpoint/test_mx_loading.py
+[a5-launcher]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a5.sh
+[common-launcher]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a3.sh
+[quant-converter]: https://gitcode.com/rui-zhang/torchtitan-npu_main/blob/9f84a815f9ec52108bf74457e37fb9f11ae9a7f0/interfaces/torchao_converter.py

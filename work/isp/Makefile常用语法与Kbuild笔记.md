@@ -2,9 +2,7 @@
 
 Makefile 描述目标、依赖及生成目标所需的命令；GNU Make 根据依赖关系和文件时间决定需要执行哪些命令。本文以 GNU Make 为准，最后结合 VIPROC 驱动介绍 Linux 内核 Kbuild 的写法。
 
-
-
-`CMakeLists.txt` 解决的是启动之前的问题：**这个程序由哪些源文件和库组成，要用什么选项把它构建出来？**
+`CMakeLists.txt` 描述项目由哪些源文件和库组成、使用哪些构建选项。选用 Unix Makefiles 生成器时，CMake 根据这些信息生成供 Make 执行的规则，示例见第 11 节。
 
 ## 1. 基本规则
 
@@ -155,7 +153,7 @@ endif
 ```
 
 - `ifeq` / `ifneq`：比较两个展开后的字符串是否相等 / 不相等。
-- `ifdef` / `ifndef`：判断变量是否具有非空值 / 非该情况；判断的是变量本身的值，复杂的间接展开判断可明确使用 `$(strip ...)` 配合 `ifeq`。
+- `ifdef` / `ifndef`：检查变量保存的内容是否非空 / 为空。比如 `A = $(B)` 且 `B` 未定义时，`ifdef A` 仍为真，因为 `A` 存着引用文本。若要判断展开后是否仍有非空白内容，用 `ifneq ($(strip $(A)),)`。
 - Make 的条件语句在**读取 Makefile 时**生效，不是 shell 的运行时 `if`。
 - `#` 通常用于 Makefile 注释；命令行中则由 shell 解析，细节取决于上下文和引用方式。
 
@@ -164,7 +162,7 @@ include config.mk
 -include optional.mk
 ```
 
-`include` 读取另一个 Makefile；缺失文件会在 Make 尝试重建它后导致错误。`-include` 对无法读取或重建的包含文件不报致命错误，常用于可选配置和自动生成的依赖文件。两者都先展开文件名。
+`include` 和 `-include` 都先展开文件名。文件缺失时，Make 会继续读取其余规则，再尝试生成缺失文件。若成功生成，Make 会重新读取构建文件。若缺少生成规则或生成失败，`include` 会报错，`-include` 则允许继续，因而常用于可选配置和自动生成的依赖文件。已有文件中的语法错误仍会报错。见 [GNU Make 手册第 3.3 节](https://www.gnu.org/software/make/manual/html_node/Include.html)。
 
 ## 7. 命令、shell 与转义
 

@@ -2,11 +2,23 @@
 title: 面向 ATen 与 torch_npu 源码阅读的 C++ 基础
 type: concept
 created: 2026-07-26
-updated: 2026-07-26
+updated: 2026-12-23
 tags: [cpp, aten, torch-npu, 模板, raii, 智能指针, 宏]
 sources:
   - https://eel.is/c++draft/temp
   - https://eel.is/c++draft/cpp.pre
+  - https://eel.is/c++draft/temp.deduct.call
+  - https://eel.is/c++draft/dcl.type.decltype
+  - https://eel.is/c++draft/lib.types.movedfrom
+  - https://eel.is/c++draft/unique.ptr.single.ctor
+  - https://eel.is/c++draft/stmt.if
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/core/ATen_fwd.h
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/core/TensorBase.h
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/Dispatch.h
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/headeronly/core/Dispatch.h
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/util/intrusive_ptr.h
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/library.h
+  - https://man7.org/linux/man-pages/man1/ldd.1.html
   - https://en.cppreference.com/w/cpp/language/templates
   - https://en.cppreference.com/w/cpp/language/raii
   - https://en.cppreference.com/w/cpp/memory
@@ -20,6 +32,9 @@ sources:
 ATen 与设备后端的 C++ 代码难读，通常不是因为某一行算法复杂，而是因为一段行为被模板、宏、代码生成、静态注册和多层类型包装分散到了不同文件。有效的阅读顺序是先找运行时入口和数据流，再按需补语言细节。
 
 ---
+
+> [!note] 版本范围
+> PyTorch 源码按 [`1b239e6a4a8`](https://github.com/pytorch/pytorch/tree/1b239e6a4a8)（`2.17.0a0`）核对。示例片段补齐头文件、外围定义和测试代码后，使用 G++ 13、C++20 与 PyTorch `2.12.0+cu130` 的头文件和 CPU 库编译运行。新版仅检查源码及重新生成的 ATen 代码。下文的 `PrivateUse1` 注册与 `op_npu` 是示意，历史 `torch_npu` 版本的具体注册和设备调用需对照对应后端仓库与构建。
 
 ## 一、先建立阅读地图
 
@@ -65,12 +80,18 @@ ATen 是 PyTorch C++ 层的基础 tensor 库；PyTorch C++ API 的分层介绍�
 ### 1. `const`、指针与引用
 
 ```cpp
-const Tensor& x;      // 对 Tensor 的只读左值引用，不复制对象
-Tensor& out;          // 可修改的左值引用，常用于 out/in-place
-Tensor&& tmp;         // 右值引用，可能参与移动或完美转发
-const Tensor* p;      // 指向 const Tensor 的指针
-Tensor* const p2;     // 指针本身不能改指向，Tensor 可改
+void inspect_args(
+    const Tensor& x,   // 通过该引用不能给句柄重新赋值
+    Tensor& out,       // 可修改的左值引用，常用于 out/in-place
+    Tensor&& tmp,      // 具体类型的右值引用
+    const Tensor* p,   // 指向 const Tensor 的指针
+    Tensor* const p2   // 函数体中不能给 p2 改指向
+);
 ```
+
+这里假设 `Tensor` 是 `at::Tensor`。`const` 限定句柄，底层数据仍可能被修改。例如当前提交的 [`TensorBase::fill_`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/core/TensorBase.h#L157) 是 `const` 成员函数，`x.fill_(0)` 可以改写数据。判断算子会写哪些张量，还要核对 schema 和实现。
+
+`Tensor&&` 中的具体类型已经确定，无法像 [转发引用](https://eel.is/c++draft/temp.deduct.call) 那样推导。函数体里直接使用名字 `tmp` 得到的是左值表达式。
 
 阅读函数签名时先标记：
 
@@ -84,14 +105,16 @@ C++ 引用和 cv 限定规则见 [References](https://en.cppreference.com/w/cpp/
 ### 2. `auto` 不代表“没有类型”
 
 ```cpp
-auto x = expr;          // 通常会去掉顶层 const 和引用
-auto& x = expr;         // 保留引用
-const auto& x = expr;   // 只读引用，也能延长某些临时对象的生命周期
-decltype(expr) x;       // 按 decltype 规则取得类型
-decltype(auto) x = expr;// 保留表达式的引用性
+const int n = 3;
+auto a = n;              // int
+auto& b = n;             // const int&
+const auto& c = 3;       // const int&，延长这个临时量的生命周期
+decltype(n) d = n;       // const int
+decltype(auto) e = n;    // const int
+decltype(auto) f = (n);  // const int&
 ```
 
-遇到 `auto` 时不要猜类型，沿右侧表达式或让 IDE/编译器显示。`decltype(auto)` 返回局部变量引用可能造成悬空引用，阅读工具函数时要特别小心。
+`decltype(auto)` 按 [`decltype` 规则](https://eel.is/c++draft/dcl.type.decltype) 推导。上例中的裸名字 `n` 取声明类型，加括号的 `(n)` 按左值表达式推导出引用。用它推导函数返回类型时，要检查是否返回了对局部对象的悬空引用。
 
 对应文档：[Placeholder type specifiers (`auto`)](https://en.cppreference.com/w/cpp/language/auto) · [`decltype`](https://en.cppreference.com/w/cpp/language/decltype)。
 
@@ -99,23 +122,27 @@ decltype(auto) x = expr;// 保留表达式的引用性
 
 实用层面只需先分：
 
-- **左值**：有稳定身份，可取地址，常绑定到 `T&`。
-- **右值/临时值**：通常即将销毁，可绑定到 `T&&` 或 `const T&`。
-- `std::move(x)` 本身不移动数据，只把表达式转换成可被移动构造/赋值接受的右值。
-- 移动后的对象仍然有效，但具体值通常只能假设为“有效但未指定”。
+- **左值**（lvalue）标识对象或函数。具名变量表达式通常是左值，但位域等左值不能取地址。
+- **右值**包括纯右值（prvalue，如 `3`）和将亡值（xvalue，如对对象使用 `std::move(x)`）。后者仍可指向生命周期很长的对象。
+- `std::move(x)` 本身只做类型转换。是否移动取决于接收方，传入 `const` 对象时也可能选中复制构造。
+- [标准库类型的移后状态](https://eel.is/c++draft/lib.types.movedfrom)除另有规定外是“有效但未指定”。自定义类型要看自身契约。
 
 这能解释为什么某些容器 `push_back(std::move(x))` 后 `x` 不再保存原内容，也能帮助识别临时 tensor handle 和资源 wrapper 的生命周期。对应文档：[Value categories](https://en.cppreference.com/w/cpp/language/value_category) · [`std::move`](https://en.cppreference.com/w/cpp/utility/move)。
 
 ### 4. namespace、别名与限定查找
 
 ```cpp
-namespace at::native {
-using TensorList = at::ITensorListRef;
-
-auto y = at::empty(...);   // 限定名
-auto z = empty(...);       // 依赖当前作用域和 using 的非限定查找
+namespace example {
+using Inputs = at::TensorList;
+using at::empty;
+void allocate() {
+    auto y = at::empty({2, 3});   // 限定名
+    auto z = empty({2, 3});       // 非限定查找找到上面的 using 声明
+}
 }
 ```
+
+当前提交的 [`ATen_fwd.h`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/core/ATen_fwd.h#L29-L30) 分别把 `at::TensorList` 和 `at::ITensorListRef` 定义为 `c10::ArrayRef<Tensor>` 和 `c10::IListRef<Tensor>`。二者是不同类型。
 
 同名函数在 `at`、`at::native`、`c10`、后端命名空间里可能完全不同。看到非限定调用时，先检查：
 
@@ -204,7 +231,7 @@ void h(T&& x);  // 若 T 被推导，这可能是 forwarding reference
 template <typename T>
 void convert(T x) {
     if constexpr (std::is_same_v<T, float>) {
-        // 只为 float 参与编译
+        // T 为 float 时实例化这个分支
     } else {
         // 其他类型
     }
@@ -213,7 +240,7 @@ void convert(T x) {
 
 - **显式特化**：为某个具体类型提供单独实现。
 - **偏特化**：只适用于类/变量模板，为一组类型提供实现。
-- `if constexpr`：条件在编译期决定，未选分支不实例化。
+- [`if constexpr`](https://eel.is/c++draft/stmt.if) 在模板实例化时若条件已确定，未选分支不实例化。两个分支仍须满足语法要求，非模板代码里的未选分支也要通过语义检查。
 
 这类代码解释了“同一个源码函数对 fp16 和 fp32 行为为何不同”。对应文档：[Template specialization](https://en.cppreference.com/w/cpp/language/template_specialization) · [`if constexpr`](https://en.cppreference.com/w/cpp/language/if)。
 
@@ -247,7 +274,7 @@ void f(T x);
 
 ### 6. PyTorch 中的 dtype dispatch 宏
 
-后端常见逻辑是：运行时取得 tensor dtype，再通过宏展开成 `switch`，每个 case 给 `scalar_t` 绑定具体 C++ 类型并实例化模板/lambda。阅读时应手工展开成：
+预处理时，宏展开为含多个 `case` 的 `switch`。编译时，各分支为 `scalar_t` 指定具体 C++ 类型，编译器据此实例化模板。运行时只根据张量 dtype 选择已生成的分支。
 
 ```text
 运行时 dtype
@@ -262,7 +289,7 @@ void f(T x);
 - 为什么编译错误会出现在某个 `scalar_t` 实例化上。
 - 为什么新 dtype 既要加入 dispatch 集合，也要保证 kernel 表达式对该类型合法。
 
-具体宏集合会随 PyTorch 版本变化，应以当前源码定义为准，不把某个宏名当稳定 API。
+例如当前的 [`AT_DISPATCH_FLOATING_TYPES`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/Dispatch.h#L183-L205) 只列出 Double 和 Float，后缀 `_AND_HALF` 再加入 Half。沿 [`AT_DISPATCH_CASE`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/Dispatch.h#L65-L70) 和 [`THO_DISPATCH_SWITCH_TMPL`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/headeronly/core/Dispatch.h#L8-L51) 可找到类型别名和真正的 `switch`。这里选择的是 dtype，dispatcher 按分派键选实现是另一步。
 
 ---
 
@@ -270,7 +297,7 @@ void f(T x);
 
 ### 1. 核心规则
 
-RAII 把资源的获取与对象初始化绑定，把释放放进析构函数；离开作用域时，无论正常返回还是异常栈展开，已构造对象都会按逆序析构。
+RAII 把资源的获取与对象初始化绑定，把释放放进析构函数。正常离开作用域或异常栈展开时，已完成构造的自动存储期局部对象按构造的逆序析构。构造函数若抛出异常，已构造完成的基类和成员会被清理，尚未完成构造的整个对象不会执行自身析构函数。
 
 ```cpp
 class File {
@@ -328,11 +355,11 @@ RAII 可管理：
 以下模式常见于框架内部：
 
 ```cpp
-DeviceGuard guard(device);
-NoGradGuard no_grad;
+c10::DeviceGuard guard(device);
+c10::NoGradGuard no_grad;
 ```
 
-对象构造时切换状态，析构时恢复先前状态。不要把它误读为“只创建了一个没用的局部变量”；这个局部变量的生命周期本身就是行为。
+[`DeviceGuard`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/core/DeviceGuard.h#L13-L49) 临时切换设备，[`NoGradGuard`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/core/GradMode.h#L13-L33) 通过基类 `AutoGradMode` 保存并关闭当前线程的梯度模式。离开作用域时按构造的逆序恢复状态。
 
 ---
 
@@ -344,7 +371,7 @@ NoGradGuard no_grad;
 T* / T&                 通常不表达所有权，需要看约定
 std::unique_ptr<T>      独占所有权
 std::shared_ptr<T>      共享所有权，控制块计数
-std::weak_ptr<T>        观察 shared_ptr 对象，不延长生命周期
+std::weak_ptr<T>        观察被管理对象，不延长该对象的生命周期
 c10::intrusive_ptr<T>   引用计数嵌入对象，PyTorch 内部常见
 ```
 
@@ -353,13 +380,16 @@ C++ 标准智能指针总览见 [Dynamic memory management](https://en.cpprefere
 ### 2. `unique_ptr`
 
 ```cpp
-auto p = std::make_unique<State>();
-consume(std::move(p));
+auto p = std::make_unique<int>(42);
+auto borrow = [](std::unique_ptr<int>&& arg) { return *arg; };
+auto consume = [](std::unique_ptr<int> arg) { return *arg; };
+int a = borrow(std::move(p));   // 只绑定引用，p 仍拥有对象
+int b = consume(std::move(p));  // 按值移动构造形参，p 变空
 ```
 
 - 不可复制，可以移动。
-- `std::move(p)` 后所有权转移，原 `p` 通常为空。
-- 默认用 `delete`，也可带自定义 deleter 管理 C handle。
+- 只有第二次调用实际转移了所有权。[移动构造的后置条件](https://eel.is/c++draft/unique.ptr.single.ctor)保证原 `p.get() == nullptr`。
+- 单对象版本默认用 `delete`，数组版本用 `delete[]`，也可带自定义 deleter 管理 C handle。
 
 对应文档：[`std::unique_ptr`](https://en.cppreference.com/w/cpp/memory/unique_ptr)。
 
@@ -383,14 +413,14 @@ if (auto locked = observer.lock()) {
 
 ### 4. PyTorch 的 `intrusive_ptr`
 
-PyTorch 内部常见 `c10::intrusive_ptr`：引用计数存放在被管理对象内，而不是单独控制块。阅读时仍使用同一套问题：
+PyTorch 内部常见 `c10::intrusive_ptr`。当前的 [`intrusive_ptr_target`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/util/intrusive_ptr.h#L146-L190) 将强、弱引用计数放在对象内的同一个原子字段 `combined_refcount_` 中。阅读时仍使用同一套问题：
 
 - 谁持有强引用。
 - 哪一次拷贝增加引用计数。
 - 哪次 reset/析构可能让计数归零。
 - 裸指针或借用引用是否跨越了 owner 的生命周期。
 
-`Tensor` 本身是轻量 handle，内部持有实现对象；复制 `Tensor` 通常不是复制整块 tensor 数据。ATen 的总体角色见 [PyTorch C++ API: ATen](https://docs.pytorch.org/cppdocs/#aten)；具体内部类型以当前源码为准。
+[`at::Tensor`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/templates/TensorBody.h#L92-L109) 继承自 `TensorBase`，后者以 [`impl_`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/core/TensorBase.h#L915-L923) 持有 `TensorImpl` 的侵入式智能指针。普通复制会共享实现对象和底层数据。
 
 ### 5. 常见 bug 模式
 
@@ -417,7 +447,7 @@ PyTorch 内部常见 `c10::intrusive_ptr`：引用计数存放在被管理对象
 它不是普通函数：
 
 - 参数可能被展开多次。
-- 不遵守 C++ 类型系统。
+- 预处理器不检查实参类型，展开后的 C++ 代码仍要通过类型检查。
 - `#` 可字符串化参数。
 - `##` 可拼接 token，制造新标识符。
 - `__VA_ARGS__` 接受可变参数。
@@ -469,13 +499,13 @@ TORCH_LIBRARY_IMPL(my_namespace, PrivateUse1, m) {
 }
 ```
 
-概念上，宏会生成静态初始化代码：动态库加载时把 `my_kernel` 放进 dispatcher registry。于是：
+当前的 [`TORCH_LIBRARY_IMPL`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/library.h#L1039-L1060) 展开后声明一个初始化函数和一个静态 `TorchLibraryInit` 对象。默认构建在对象构造时调用该函数，由 `m.impl` 登记实现。
 
-- 注册行为发生在 `import`/动态库加载阶段。
+- 对普通动态扩展，注册通常发生在加载共享库时。若启用实验性的 [`TORCH_LIBRARY_THREAD_UNSAFE_LAZY_INIT`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/library.h#L875-L927)，静态构造时只登记初始化器，实际注册推迟到初始化器执行时。
 - 没有业务代码显式调用“注册函数”。
 - 动态库未加载、链接器裁剪或注册到错误 key，都可能表现为“实现不存在”。
 
-PyTorch 自定义算子的注册路径见 [Custom C++ and CUDA Operators](https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html) 与 [Extending PyTorch](https://docs.pytorch.org/docs/stable/notes/extending.html)。
+PyTorch 自定义算子的注册路径见 [Custom C++ and CUDA Operators](https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html) 与 [当前源码中的分派说明](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/extending.md#L1106-L1127)。
 
 ---
 
@@ -501,20 +531,22 @@ PyTorch 自定义算子的注册路径见 [Custom C++ and CUDA Operators](https:
 - 未定义符号到 import 时才暴露。
 - C++ name mangling 使符号名看起来陌生。
 
-### 2. 常用只读工具
+### 2. 检查依赖与符号
+
+只对可信文件使用 [`ldd`](https://man7.org/linux/man-pages/man1/ldd.1.html)，某些情况下它可能执行目标代码。对来源不明的文件先用 `readelf -d` 查看直接依赖。
 
 ```bash
 ldd path/to/extension.so
 readelf -d path/to/extension.so
 readelf -Ws path/to/extension.so
-nm -C path/to/extension.so
+nm -D -C path/to/extension.so
 objdump -T path/to/extension.so
 c++filt '_Z...'
 ```
 
-- `ldd`：查看运行时依赖解析到哪里。
+- `ldd` 显示当前环境下的依赖解析结果。要确认某个运行中进程已加载的文件，可查该进程的 `/proc/<pid>/maps`。
 - `readelf -d`：看 `NEEDED`、RPATH/RUNPATH。
-- `readelf -Ws` / `nm -C`：看符号是否存在及是否未定义。
+- `readelf -Ws` 查看可用的符号表，`nm -D -C` 查看动态符号并反解 C++ 名字。注意区分未定义引用与本库导出的定义。
 - `c++filt`：反解 C++ mangled name。
 
 工具文档可从 GNU Binutils 手册进入：[GNU Binutils](https://sourceware.org/binutils/docs/)；动态链接器行为见 [`ld.so(8)`](https://man7.org/linux/man-pages/man8/ld.so.8.html)。
@@ -586,9 +618,9 @@ rg -n '#define +MACRO_NAME' .
 ### 4. 识别常见 PyTorch 类型和习惯
 
 - `at::Tensor`：tensor handle，不等于整块数据的值拷贝。
-- `TensorList` / `ArrayRef<T>`：常是非 owning view，生命周期由原容器保证。
-- `c10::optional<T>` / `std::optional<T>`：值可能不存在。
-- `IntArrayRef` / `SymInt` 相关类型：shape/stride 可能是借用视图或符号整数。
+- `TensorList` / [`ArrayRef<T>`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/util/ArrayRef.h#L33-L60) 借用底层元素。原容器仍存活也要检查重新分配是否使地址失效。
+- `std::optional<T>` 表示值可能不存在。当前 [`c10::optional`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/util/Optional.h#L11-L24) 是有条件引入的兼容名称，定义 `C10_NODEPRECATED` 时不可依赖它。
+- `IntArrayRef` 借用 `int64_t` 序列。[`SymInt`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/core/SymInt.h#L20-L38) 可表示具体或符号整数，[`SymIntArrayRef`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/core/SymIntArrayRef.h#L10-L15) 则借用一组这样的值。
 - `TORCH_CHECK` 一类检查：失败时构造框架异常，通常最终转成 Python 异常。
 - guard 类：构造/析构会切换和恢复设备、stream、grad 或 dispatch 状态。
 
@@ -599,8 +631,8 @@ rg -n '#define +MACRO_NAME' .
 看到：
 
 ```cpp
-Tensor& op_out(..., Tensor& out);
-Tensor& op_(Tensor& self, ...);
+Tensor& op_out(const Tensor& input, Tensor& out);
+Tensor& op_(Tensor& self, const Tensor& other);
 ```
 
 要核对：
@@ -611,7 +643,7 @@ Tensor& op_(Tensor& self, ...);
 - 临时输出如何回写原 `out`。
 - autograd 对原地修改的 version counter 有何要求。
 
-算子的 schema 不只是类型签名，也描述 mutation/alias 行为；自定义算子契约见 [PyTorch Custom Operators](https://docs.pytorch.org/tutorials/advanced/python_custom_ops.html)。
+可对照 [`add.Tensor`、`add_.Tensor` 和 `add.out`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/native/native_functions.yaml#L540-L568)。其中 `Tensor(a!)` 的 `a` 表示别名集合，`!` 标记可写。原地版本返回与 `self` 别名的张量，输出参数版本返回与 `out` 别名的张量。自定义算子还应核对 [`opcheck` 的 schema 检查](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/library.py#L1838-L1872)。
 
 ### 6. 读异步调用时检查生命周期
 

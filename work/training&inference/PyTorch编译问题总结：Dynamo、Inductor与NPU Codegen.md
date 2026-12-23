@@ -9,6 +9,10 @@ Dynamo backend 负责把 FX 图交给某个编译器，Inductor 内部的 NPU Co
 
 相关工作记录：[[swiglu-group-接入复盘]]
 
+本文的“当前 master”均指上述历史快照。该版[训练入口](https://gitcode.com/cann/torchtitan-npu/blob/2f056d66500afe1e2a5bf6c361d35d9e897c537f/torchtitan_npu/entry.py)在 `config.compile.enable` 时设置 `inductor_config.npu_backend = "ascendc"`。单独运行示例时需使用配套的 `torch_npu` 并传入 NPU 张量。
+
+**2026-12-23 对照上游源码。** 本地 PyTorch `1b239e6a4a8`（`2.17.0a0`）的 [`_compile_fx_main`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/compile_fx.py#L3544-L3551) 在读取分解表之前初始化设备后端。对已更名且尚未注册调度实现的 PrivateUse1 后端，[注册入口](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/codegen/common.py#L842-L876) 会检查设备模块的 `_inductor_backend_init`。排查时先确认这个钩子是否存在、是否执行，以及执行后注册了什么。下文的 `npu_backend="ascendc"` 属于当时的 NPU 配套环境，不能从上游初始化流程推断该选项在任意构建中都可用。
+
 ## 一、当前 master 与旧 `inductor_npu_ext` 的 torch.compile 方式
 
 ### 1. 完整调用链
@@ -72,7 +76,8 @@ Dynamo 负责：
 从接口角度看，Dynamo backend 大致接收：
 
 ```python
-backend(gm: torch.fx.GraphModule, example_inputs) -> callable
+def backend(gm: torch.fx.GraphModule, example_inputs):
+    return gm.forward  # 最简示例，原样执行捕获到的这一段图
 ```
 
 它面对的是“整张 FX 图”，最终返回一个可调用的编译函数。`inductor`、`eager`、
@@ -105,6 +110,7 @@ NPU Codegen 负责 NPU 节点的 lowering、调度、融合、AscendC Kernel、h
 
 ```python
 import torch
+import torch_npu
 
 def foo(x):
     y = torch.relu(x)
@@ -115,11 +121,13 @@ compiled_foo = torch.compile(
     backend="inductor",
     options={"npu_backend": "ascendc"},
 )
+x = torch.randn(8, device="npu")
+y = compiled_foo(x)  # 首次调用才触发这组输入的捕获与编译
 ```
 
 #### 第一步：Dynamo 生成 FX 图
 
-Dynamo 可能捕获成：
+Dynamo 先捕获 `torch.relu` 和加法等调用。以下用经过 ATen 规范化后的形式示意计算关系，原始 FX 的 `target` 可能仍是 Python 函数或运算符。
 
 ```text
 输入 x
@@ -148,7 +156,7 @@ tmp0 = relu(x)
 tmp1 = tmp0 + 1
 ```
 
-因为配置了 `npu_backend="ascendc"`，Inductor 才会使用 NPU AscendC Codegen。它可能把
+在配套后端和 NPU 输入下，`npu_backend="ascendc"` 选择 AscendC Codegen。它可能把
 `relu + add` 融合成一个 Kernel，概念上类似：
 
 ```cpp
@@ -259,16 +267,16 @@ decomposition table 决定。
 ```text
 Dynamo 生成 FX 图
     ↓
-AOTAutograd 创建 forward/backward 图
+AOTAutograd 追踪联合图时可按 decomposition table 展开算子
     ↓
-应用 decomposition table
+按需划分 forward/backward 图并继续做图变换
     ↓
 Inductor lowering 到 IR
     ↓
 调度、融合和 Codegen
 ```
 
-decomposition 不是最终 Kernel 生成，而是对图进行改写。
+分解是对图的改写。不同后端还可在其他阶段应用分解规则，不能假定分解总在前反向图划分完成后才执行。
 
 ### 3. 与其他术语的区别
 
@@ -324,8 +332,7 @@ return torch.nn.functional.silu(gate) * up
 
 ### 1. 定义：把 FX/ATen 节点翻译成 Inductor IR
 
-`lowering` 可以理解为“降低抽象层次”。Dynamo 捕获到的 FX 图仍然接近 ATen 算子图，
-例如 `aten.add.Tensor`、`aten.mm`、`aten.native_layer_norm`。Inductor 需要把这些节点翻译
+`lowering` 可以理解为“降低抽象层次”。在这条训练链中，Dynamo 捕获的 FX 图经过 AOTAutograd 等处理后，交给 Inductor lowering 的节点通常已规范化为 ATen 算子，例如 `aten.add.Tensor`、`aten.mm`、`aten.native_layer_norm`。Inductor 需要把这些节点翻译
 成自己能够调度和优化的中间表示（Inductor IR），这一步就是 lowering。
 
 从实现角度看，Inductor 的 `GraphLowering` 会遍历 FX 图的节点，并为每个节点查找已注册的
@@ -364,7 +371,7 @@ Fusion、代码生成和 runtime wrapper
 ```text
 aten.silu(x)
     ↓ decomposition
-neg(x) + exp(x) + add(1) + reciprocal/mul
+u = neg(x) → v = exp(u) → d = add(1, v) → y = mul(x, reciprocal(d))
     ↓ lowering
 多个 Pointwise IR 节点
     ↓ scheduler/fusion
@@ -426,8 +433,7 @@ Inductor 主要负责参数、布局、依赖和调用包装。
 1. 从错误栈中确认具体 `target`，例如 `aten.foo.default`，不要只看最外层的
    `torch.compile` 异常；
 2. 记录该节点的输入 shape、dtype、device、layout/stride 以及动态 shape 约束；
-3. 分别测试 eager、`backend="eager"`、普通 Inductor 和 `npu_backend="ascendc"`，判断问题
-   出现在 Dynamo、Inductor 通用 lowering 还是 NPU-specific lowering；
+3. 依次对照原生 eager、`backend="eager"`、`backend="aot_eager"` 和目标 Inductor，分别检查算子执行、Dynamo 捕图、AOTAutograd 前反向构图及后端编译。若要比较两种 NPU Codegen，还需确认实际选择了不同后端，见 [PyTorch 编译排障指南](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_troubleshooting.html)；
 4. 临时打开或关闭对应 decomposition，比较“直接 lowering 原算子”和“分解后 lowering 基础算子”的结果；
 5. 查找 NPU backend 中该 ATen 算子的 lowering 注册、shape/dtype 分支和 extern kernel 声明；
 6. 用最小输入构造单算子复现，再逐步加回 layout、动态 shape、autocast、梯度和融合上下文。
@@ -475,7 +481,7 @@ FX 节点 → 不做通用 IR lowering
        → NPU runtime 调用 AscendC 或厂商库
 ```
 
-这种方式仍然属于编译图的一部分，通常不会像 graph break 那样回到 Python；但该节点对
+外部调用仍在编译图中。厂商库调用可能是编译器主动选择的高效实现，看到 `ExternKernel` 本身不能证明发生了 fallback。可对照 [当前 PyTorch 的 `make_fallback` 注册](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/lowering.py#L3258-L3310) 和实际生成代码判断。该节点对
 Inductor 来说是“黑盒”，前后 pointwise 节点往往不能跨过它融合。若要让它可靠参与
 `torch.compile`，通常还需要注册正确的设备 kernel、fake/meta 实现（用于形状和 dtype 推导）、
 必要的 autograd 规则，并准确声明 aliasing/mutation。
@@ -508,10 +514,12 @@ loss，往往不容易发现。因此训练热路径不应默认接受隐式 CPU
     │    └─ 改写成基础算子 → lowering → 仍可调度/融合
     └─ 没有可靠 decomposition
          ├─ 有厂商实现 → ExternKernel/custom op → 图内黑盒调用
-         └─ 没有实现 → graph break/eager 或 device fallback
+         └─ 没有实现 → 检查是否有可用的 dispatcher fallback，否则可能报错
 ```
 
-优先级通常是：先确认是否存在数值等价且性能可接受的 decomposition；否则选择明确的
+Inductor lowering 失败不会自动让 Dynamo 在该节点断图。手动划出 eager 区域也要求 eager 本身有可用实现，`fullgraph=True` 不允许在该图内断图。
+
+排查时可先确认是否存在数值等价且性能可接受的 decomposition；否则选择明确的
 NPU extern/custom op；最后才允许 graph break 或 CPU fallback。分解会增加 IR 节点和编译工作，
 但仍保留优化空间；fallback 则通常牺牲融合、设备一致性或编译可预测性。
 
@@ -570,8 +578,8 @@ NPU extern/custom op；最后才允许 graph break 或 CPU fallback。分解会�
              ├─ 是 → 图内黑盒调用 → 检查 fake/autograd/布局和性能
              └─ 否
                   ↓
-        是否允许该区域 graph break？
-             ├─ 是 → eager 执行 → 记录断图和同步代价
+        eager 有可用实现，且允许显式划出该区域？
+             ├─ 是 → 在编译边界外执行 → 记录断图和同步代价
              └─ 否 → 显式报错，补充 lowering 或 NPU kernel
 ```
 

@@ -2,11 +2,13 @@
 title: LLM 推理引擎与服务化
 type: query
 created: 2026-08-31
-updated: 2026-08-31
+updated: 2026-12-22
 tags: [ai-infra, inference, vllm, sglang, mindie, serving, kv-cache]
 sources:
   - "[[npu-training-adaptation-learning-path]]"
   - "[[deepseek-v4-architecture-and-execution]]"
+  - https://proceedings.mlr.press/v202/leviathan23a.html
+  - https://docs.nvidia.com/nim/benchmarking/llm/latest/metrics.html
 ---
 
 # LLM 推理引擎与服务化
@@ -31,18 +33,18 @@ HTTP/RPC 请求
 
 ## 必学概念
 
-- **Prefill / Decode**：前者计算密集、一次处理大量 prompt token；后者逐 token 生成、KV 访问和调度开销突出。
+- **Prefill / Decode**：长提示的 prefill 可并行处理许多 token，常受算力限制。常规自回归 decode 每个请求每步新增一个 token，小批量时常受权重读取、KV 访问和调度开销限制。具体瓶颈随批量与上下文长度变化。
 - **Continuous batching**：每轮把已完成请求移出、把新请求插入，提升设备利用率，同时要控制长请求对短请求的影响。
 - **KV Cache**：理解 block/page、生命周期、复用、显存碎片、prefix cache 和跨请求共享；缓存布局必须和 attention kernel 对齐。
 - **调度策略**：FIFO、token budget、优先级、最大并发、抢占和 chunked prefill 的取舍。
 - **PD 分离**：prefill/decode disaggregation 可以分别扩展资源，但引入 KV 传输、路由、流量控制和故障恢复成本。
-- **规格解码与投机执行**：用 draft model 或其他预测路径换取 decode 步数，必须以端到端接受率和成本评估。
+- **投机解码（speculative decoding）**：草稿模型先提出多个候选 token，目标模型并行验证。采用匹配的接受与重采样规则可以保持目标分布。能否加速要同时测每轮接受的 token 数、起草与验证耗时，以及端到端吞吐和延迟。
 
 ## vLLM-Ascend、SGLang-Ascend 与 MindIE 的学习角度
 
 三者都要回答“模型图如何落到 Ascend 设备、请求如何被调度、KV 如何管理、kernel 如何执行”，差异主要在运行时抽象、调度/缓存策略、模型适配范围、插件边界和生产化组件。学习时不要只比较启动命令，建议固定同一模型、同一 dtype、同一并发和同一 prompt 集合，记录：
 
-- TTFT（首 token 延迟）、TPOT/ITL（生成间隔）、端到端延迟和 P99；
+- TTFT（首 token 延迟）、TPOT、ITL、端到端延迟及各自的 P99。若以收到最后一个 token 为终点，输出 $n>1$ 个 token 的单请求平均间隔为 $\mathrm{TPOT}=(t_{\mathrm{last}}-t_{\mathrm{first}})/(n-1)$。有些工具把此均值也叫 ITL。统计相邻 token 的单次间隔分布时要另行注明，避免把两种 P99 混用。
 - prefill/decode 吞吐、并发上限、KV Cache 命中率、显存峰值；
 - graph break/fallback、通信比例、首次编译时间和长稳运行错误；
 - 模型改造量：权重格式、custom op、attention backend、量化和多卡启动方式。

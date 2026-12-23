@@ -2,7 +2,7 @@
 title: Kernel 接入与性能工程
 type: query
 created: 2026-08-31
-updated: 2026-08-31
+updated: 2026-12-22
 tags: [ai-infra, kernel, ascendc, triton, cuda, profiling, optimization]
 sources:
   - "[[swiglu-group-接入复盘]]"
@@ -26,7 +26,7 @@ Kernel 工程的基本闭环是“定义语义 → 选数据布局 → 设计 ti
 1. **语义**：广播、边界、in-place、数值精度、异常输入和梯度定义是否明确。
 2. **布局**：输入输出 stride、连续性、NZ/ND 或内部格式是否一致；是否需要 transpose/contiguous。
 3. **切分**：根据 M/N/K、sequence、head、expert 和 dtype 选择 tile；尾块如何处理，是否需要 padding。
-4. **搬运**：HBM 与片上 buffer 之间的读写是否合并，能否 double buffer；中间结果是否重复落盘。
+4. **搬运**：HBM 与片上 buffer 之间的读写是否合并，能否 double buffer；中间结果是否反复写回 HBM 再读入。
 5. **计算单元**：elementwise/归一化偏向 Vector，矩阵乘/投影偏向 Cube；混合算子要安排数据转换和同步。
 6. **融合边界**：融合能否减少读写和 launch；不要只看单 kernel 时间，必须看上下游布局和端到端收益。
 

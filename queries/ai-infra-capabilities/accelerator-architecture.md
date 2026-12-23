@@ -2,11 +2,12 @@
 title: GPU 与 Ascend NPU 体系结构基础
 type: query
 created: 2026-08-31
-updated: 2026-08-31
+updated: 2026-12-22
 tags: [ai-infra, npu, gpu, architecture, performance]
 sources:
   - "[[npu-training-adaptation-learning-path]]"
   - "[[deepseek-v4-architecture-and-execution]]"
+  - https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#roofline-charts
 ---
 
 # GPU 与 Ascend NPU 体系结构基础
@@ -17,7 +18,7 @@ sources:
 
 | 通用概念 | GPU 中的常见叫法 | Ascend 中的学习抓手 | 需要关注的现象 |
 | --- | --- | --- | --- |
-| 标量控制 | CUDA core / scalar pipeline | Scalar | 分支、索引、控制流是否成为瓶颈 |
+| 标量控制 | warp 调度、分支与谓词执行 | Scalar | 分支、索引、控制流是否成为瓶颈 |
 | 向量计算 | SIMD/SIMT 执行单元 | Vector | elementwise、归一化、激活的吞吐和对齐 |
 | 矩阵计算 | Tensor Core | Cube | GEMM、attention 投影和量化矩阵乘 |
 | 片上高速存储 | register/shared memory/cache | L1/L2、Unified Buffer 等片上 buffer | 重用、容量、bank/conflict、搬运次数 |
@@ -30,7 +31,7 @@ sources:
 
 - **计算密集 vs 访存密集**：先估算 FLOPs、读写字节数和并行工作量，再判断瓶颈。
 - **Arithmetic Intensity**：`FLOPs / Bytes`。强度低的算子通常先受带宽限制，高强度 GEMM 才更可能受矩阵计算吞吐限制。
-- **Roofline**：把算术强度与设备峰值带宽/峰值算力比较，得到理论上界；实测还会受 launch、同步、占用率和布局影响。
+- **Roofline**：2026-12-22 修正：设同一精度下的峰值算力为 $P$（FLOP/s）、所考察存储层级的带宽为 $B$（byte/s），该层级的算术强度为 $I$（FLOP/byte）。吞吐上界为 $\min(P,BI)$，转折点是 $P/B$。例如 $P=100$ TFLOP/s、$B=2$ TB/s，转折点为 50 FLOP/byte。若 $I=20$ FLOP/byte，上界为 40 TFLOP/s。实测还会受 launch、同步、占用率和布局影响。
 - **端到端账本**：算子耗时之外，记录 host launch、同步、通信、数据格式转换和 pipeline bubble。
 
 ## Ascend 适配中最容易忽略的维度

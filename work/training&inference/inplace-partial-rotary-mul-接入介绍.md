@@ -142,6 +142,8 @@ setattr(model_module, binding_name, npu_apply_rotary_emb_partial_complex_)
 不是模型专用。其他模型如果没有这个绑定会直接跳过；如果提供同名绑定，则必须遵循
 相同的五参数接口和预计算 cache 契约。
 
+这里改的是模块属性。进程中所有通过该属性查找函数的模型实例都会看到新绑定，后续构建一个关闭 converter 的实例不会自动恢复 fallback。做开关对照时应分别启动进程，或在测试结束时恢复原绑定。
+
 ## 6. cos/sin cache 是怎样准备的
 
 DeepSeek-V4 的配置解析在检测到 `npu_rope` 或 `npu_rope_inplace_partial` 任一 converter
@@ -201,6 +203,8 @@ x / freqs_cis / partial_slice / inverse / positions
        └─ 原地更新后返回原 x
 ```
 
+算子的 `partial_slice=[start, end]` 表示左闭右开区间，旋转宽度 `end - start` 必须为偶数，且等于 cos/sin 的末维。公开接口就地写入并返回 `None`，外层 Python 函数才返回 `x`。按 [CANN 9.2.X 接口说明](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/API/aolapi/context/ops-transformer/torchapi_inplace_partial_rotary_mul.md)，还需检查输入连续性和头维限制。该文档列出的硬件覆盖范围比 `ef6102f` 的 A5 限制更广，部署时需同时满足 converter 和所装算子包的要求。
+
 ### 7.1 输入形状适配
 
 CANN 算子按四维形式处理输入，当前只通过 `unsqueeze` 增加维度：
@@ -212,6 +216,8 @@ CANN 算子按四维形式处理输入，当前只通过 `unsqueeze` 增加维�
 | TND Attention | `[T, N, D]` | `[1, T, N, D]` |
 | TND Compressor | `[T, D]` | `[1, T, 1, D]` |
 
+在 `ef6102f` 中，二维和三维输入只有在 `positions` 为 `[T]` 或 `[1,T]` 且 `T == x.size(0)` 时才按 TND 处理。否则三维输入按 `[B,S,D]` 处理，二维输入报错。
+
 `unsqueeze` 得到的 Tensor 与原 Tensor 共享 storage，因此算子对 `x_for_op` 的原地更新
 会反映到原输入上。
 
@@ -219,7 +225,7 @@ CANN 算子按四维形式处理输入，当前只通过 `unsqueeze` 增加维�
 
 - `positions is None`：直接使用 cache 的前 `seqlen` 个位置。
 - 传入 `positions`：对预计算 cache 做一次位置索引。
-- 二维 `positions`：当前融合 RoPE 使用第一行，表示 batch 间共享位置。
+- 二维 `positions`：当前融合 RoPE 只使用第一行，要求各 batch 的位置相同。各行不同时必须逐样本选取 cache 或使用支持该布局的路径。
 - `inverse=True`：cos 保持不变，只对 sin 取负。
 
 ## 8. 当前实现刻意删除了什么

@@ -2,9 +2,12 @@
 title: DeepSeek-V4 架构与执行流程
 type: concept
 created: 2026-08-15
-updated: 2026-08-15
+updated: 2026-12-23
 tags: [deepseek-v4, MoE, 混合注意力, mHC, pipeline-parallel, context-parallel]
 sources:
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json
   - https://huggingface.co/docs/transformers/v5.12.0/model_doc/deepseek_v4
   - https://api-docs.deepseek.com/news/news260813/
   - https://api-docs.deepseek.com/news/news260424/
@@ -30,28 +33,31 @@ sources:
 
 ```mermaid
 flowchart TD
-    A[input_ids / position_ids] --> E[Token Embedding]
-    E --> H0[多路 hidden streams\n[B,S,hc_mult,D]]
+    A[input_ids] --> E[Token Embedding]
+    E --> H0["多路 hidden streams<br/>[B,S,hc_mult,D]"]
     H0 --> L0
 
     subgraph DECODER[重复 N 层 Decoder Block]
-      L0[Hyper-Connection pre mix] --> ATT[按 layer_type 选择注意力]
+      L0[attn_hc pre mix + RMSNorm] --> ATT[按 layer_type 选择注意力]
       ATT --> AMIX[Hyper-Connection post/comb]
-      AMIX --> R[Router / MLP 路径]
-      R --> FMIX[Hyper-Connection post/comb]
+      AMIX --> R[ffn_hc pre mix + RMSNorm]
+      R --> ROUTE[hash 或动态路由]
+      ROUTE --> EXP[路由专家加权汇总]
+      R --> SHARED[共享专家]
+      SHARED --> SUM[相加]
+      EXP --> SUM
+      SUM --> FMIX[Hyper-Connection post/comb]
     end
 
+    A -->|hash 层| ROUTE
+    POS[位置信息] --> ATT
     FMIX --> MORE{还有 layer?}
     MORE -->|yes| L0
-    MORE -->|no| HC[hc_head\n多路流 -> [B,S,D]]
+    MORE -->|no| HC["hc_head<br/>多路流 → [B,S,D]"]
     HC --> N[Final RMSNorm]
     N --> O[Output projection / vocab logits]
     O --> LOSS[训练: next-token loss]
     O --> SAMPLE[推理: sampling / decoding]
-
-    R -.-> ROUTE[Top-K / hash expert routing]
-    ROUTE -.-> EXP[Shared Expert + Routed Experts]
-    EXP -.-> R
 
     ATT -.-> CACHE[CSA/HCA compressor + sliding KV cache]
     CACHE -.-> ATT
@@ -64,10 +70,10 @@ flowchart TD
 ```text
 多路 hidden streams
   -> attn_hc：决定哪些 stream 进入 attention
-  -> hybrid attention：局部/压缩/稀疏地读取上下文
+  -> RMSNorm -> hybrid attention：局部/压缩/稀疏地读取上下文
   -> attn_hc：把 attention 输出写回多路 streams
   -> ffn_hc：决定哪些 stream 进入 FFN/MoE
-  -> shared expert + routed experts
+  -> RMSNorm -> shared expert + routed experts
   -> ffn_hc：把 FFN 输出重新组合
 ```
 
@@ -81,7 +87,7 @@ flowchart TD
 
 V4 仍然是自回归 decoder-only 语言模型：输入 token 序列，按因果方向计算隐藏状态，最终预测下一个 token。训练时可以并行处理完整序列；推理时分为 prefill 和逐 token decode 两个阶段。
 
-从公开的 V4 配置示例可以看到一些代表性默认值：`hidden_size=4096`、`num_hidden_layers=43`、`n_routed_experts=256`、`num_experts_per_tok=6`、`n_shared_experts=1`、`max_position_embeddings=1048576`。这些是一个 V4 配置的默认示例，不应未经核对就当作 Pro/Flash 所有版本的固定规格。[Hugging Face DeepSeek-V4 文档](https://huggingface.co/docs/transformers/v5.12.0/model_doc/deepseek_v4)
+[Flash 配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json)为 43 层、隐藏维 4096、256 个路由专家，[Pro 配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json)为 61 层、隐藏维 7168、384 个路由专家。二者的 `max_position_embeddings` 均为 1,048,576，每层均有 1 个共享专家，每个 token 再选 6 个路由专家。主干层数不计额外的 1 个 MTP 层。
 
 ### 2. mHC：Manifold-Constrained Hyper-Connections
 
@@ -109,7 +115,7 @@ V4 使用多路 residual streams。可以把主干形状抽象为：
 
 ### 3. 混合注意力：Sliding / CSA / HCA
 
-V4 的 attention layer 由 `layer_types[i]` 选择，公开实现至少包含三类：
+Transformers v5.12.0 用 `layer_types[i]` 选择注意力。[官方参考实现](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py)按 `compress_ratios[i]` 区分 0（纯滑窗）、4（CSA）、128（HCA）。Flash 主干前两层为纯滑窗，Pro 前两层为 HCA，此后两者均从 CSA 开始交替使用 CSA 和 HCA。配置末尾额外的 0 对应 MTP 层。
 
 | 类型 | 做法 | 解决的问题 | 主要代价 |
 | --- | --- | --- | --- |
@@ -123,7 +129,7 @@ V4 的 attention layer 由 `layer_types[i]` 选择，公开实现至少包含三
 - 只对部分 head 维应用 RoPE；
 - 有可学习 attention sink；
 - 输出侧使用 grouped low-rank projection；
-- 长程压缩分支与滑动窗口 KV 分支共同进入核心 attention。
+- 每层都保留滑动窗口。只有 CSA 和 HCA 还会把可见的压缩 KV 与窗口 KV 一起用于注意力。
 
 #### CSA 的执行路径
 
@@ -158,7 +164,7 @@ CSA 需要 indexer buffer、top-k 索引和重叠状态；HCA 不需要 indexer�
 ```text
 hidden
   ├─ shared expert：所有 token 固定经过
-  └─ routed experts：Router 选择 Top-K 后才执行
+  └─ routed experts：按查表或动态 Top-K 选择后执行
 ```
 
 这两个分支解决不同问题：
@@ -166,17 +172,16 @@ hidden
 - **共享专家**承载所有 token 都可能需要的通用变换，不参与专家竞争；
 - **路由专家**提供稀疏的专门化容量，只让当前 token 激活少数专家。
 
-路由的通用抽象是：
+[官方 `Gate.forward` 和 `Expert.forward`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py)将选专家与计算权重分开。两种公开配置的前三层均按 `tid2eid[input_ids]` 查表确定专家编号，权重仍随隐藏状态变化。后续层用带校正偏置的分数做 Top-K。两种路径都从**未加偏置**的分数取值，按选中专家归一化，再乘路由缩放系数（Flash 为 1.5，Pro 为 2.5）。
 
 ```text
-router_logits = Router(hidden)
-expert_ids, routed_scores = TopK(router_logits)
-dispatch(hidden, expert_ids)
-expert_output = Experts(routed_rows, counts)
-combine(expert_output, expert_ids, routed_scores)
+scores = sqrt(softplus(RouterLinear(hidden)))
+ids = tid2eid[input_ids] if hash_layer else TopKIndices(scores + bias)
+selected = gather(scores, ids)
+weights = route_scale * selected / sum(selected, dim=-1, keepdim=True)
 ```
 
-在 V4 的早期 hash-routing 层，专家编号可以由 token id 的静态映射初始化或决定；后续层则使用动态 router。**因此 `input_ids` 不只是 embedding 的输入，在部分层还是路由计算的 sidecar。**
+因此，执行 hash 层时需要能取得原始 token ID 或预先算好的专家编号。
 
 ### 5. MTP：多 token 预测
 
@@ -184,8 +189,8 @@ V4 配置和上游模型接口保留 `num_nextn_predict_layers`/MTP 相关字段
 
 - MTP 可能需要额外的 hidden、offset、目标 token 对齐和 loss 逻辑；
 - 它不一定等价于“在最后加几个 Linear”；
-- 当前 Hugging Face 文档说明其模型实现没有实例化上游 checkpoint 的 MTP 层；
-- 当前仓库 PP 修复先覆盖 `num_mtp_modules=0`，开启 MTP 需要单独定义 stage contract。
+- Transformers v5.12.0 未实例化 checkpoint 中的 MTP 层。DeepSeek 官方参考代码创建了 `self.mtp`，但常规 `Transformer.forward` 只走主干和输出头；
+- [[DeepSeekV4 PP 通用修复方案]] 的早期设计先覆盖 `num_mtp_modules=0`，开启 MTP 需要单独定义 stage contract。
 
 ---
 
@@ -196,46 +201,48 @@ V4 配置和上游模型接口保留 `num_nextn_predict_layers`/MTP 相关字段
 ```mermaid
 flowchart TD
     IDS[input_ids] --> EMB[Embedding]
-    IDS --> HASH{早期 hash routing?}
     EMB --> STREAMS[初始化 hc_mult streams]
     STREAMS --> BLOCK[Decoder block i]
-    HASH -->|yes: tid2eid[input_ids]| EIDS[static expert ids]
-    HASH -->|no| ROUTER[Router(hidden)]
-
-    BLOCK --> PREA[attn_hc pre mix]
-    PREA --> ATTYPE{layer_types[i]}
-    ATTYPE -->|sliding| SW[local sliding KV]
+    BLOCK --> PREA[attn_hc pre mix + RMSNorm]
+    PREA --> SW[每层都取 local sliding KV]
+    PREA --> ATTYPE{压缩分支}
     ATTYPE -->|CSA| CSA[compress + indexer top-k]
     ATTYPE -->|HCA| HCA[heavy compress pool]
+    ATTYPE -->|纯滑窗| NONE[无压缩条目]
     SW --> ATTCORE[causal attention]
     CSA --> ATTCORE
     HCA --> ATTCORE
+    NONE --> ATTCORE
     ATTCORE --> POSTA[attn_hc post/comb]
-    POSTA --> PREF[ffn_hc pre mix]
-    PREF --> ROUTER
-    EIDS --> DISPATCH
-    ROUTER --> TOPK[Top-K expert ids + routed scores]
-    TOPK --> DISPATCH[token permute / counts]
-    DISPATCH --> SHARED[shared expert]
-    DISPATCH --> ROUTED[routed experts / GMM]
-    SHARED --> ACT[SwiGLU / activation]
-    ROUTED --> ACT
-    ACT --> COMBINE[combine / unpermute / weighted sum]
-    COMBINE --> POSTF[ffn_hc post/comb]
+    POSTA --> PREF[ffn_hc pre mix + RMSNorm]
+    PREF --> SHARED[共享专家 FFN]
+    PREF --> SCORES[计算专家分数]
+    IDS -->|hash 层| EIDS[查表取专家编号]
+    SCORES -->|动态层| TOPK[加校正偏置后取 Top-K 编号]
+    EIDS --> WEIGHTS[取原始分数并归一化和缩放]
+    TOPK --> WEIGHTS
+    SCORES --> WEIGHTS
+    WEIGHTS --> DISPATCH[token permute / counts / weights]
+    DISPATCH --> ROUTED[路由专家 FFN + 每个分支加权一次]
+    ROUTED --> COMBINE[unpermute + sum]
+    SHARED --> SUM[相加]
+    COMBINE --> SUM
+    SUM --> POSTF[ffn_hc post/comb]
     POSTF --> NEXT{last layer?}
     NEXT -->|no| BLOCK
     NEXT -->|yes| HCHEAD[hc_head: streams -> hidden]
     HCHEAD --> NORM[final norm]
     NORM --> LOGITS[vocab projection]
-    LOGITS --> LOSS[next-token / optional MTP loss]
+    LOGITS --> LOSS[主干 next-token loss]
 ```
 
 ### 2. 单个 MoE 层的细化
 
 ```mermaid
 flowchart LR
-    X[hidden streams] --> MIX[ffn_hc pre mix]
+    X[hidden streams] --> MIX[ffn_hc pre mix + RMSNorm]
     MIX --> R[Router]
+    T[input_ids] -->|hash 层| R
     R --> IDS[expert ids]
     R --> SCORE[routed scores]
     MIX --> S[shared expert]
@@ -253,13 +260,13 @@ flowchart LR
     SUM --> OUT[ffn_hc post/comb]
 ```
 
-在当前仓库的 `npu_swiglu_group` 接入语境中，路由专家的融合区间是：
+在 torchtitan-npu 提交 `bbd6599` 的 `npu_moe_dispatch + npu_gmm + npu_swiglu_group` 路径中，路由专家的融合区间是：
 
 ```text
 GMM-1 (w13) -> SwigluGroup -> GMM-2 (w2)
 ```
 
-而 DeepSeek-V4 专用路径中，`routed_scores` 是否传入 activation 取决于模型调用约定；如果 score 在专家输出之后单独相乘，不能仅凭“用了 SwigluGroup”断言 score 已被融合。详见 [[swiglu-group-接入复盘]]。
+`converters/kernels/moe_dispatch.py` 的 `_run_local_experts` 同步重排 token 和分数，`swiglu_group.py` 把分数作为 `weight` 传入。后续提交 `9af7bc0` 的 `override/common/swiglu_group/ascendc.py` 分别计算 gate、up 和输出投影，共三次 grouped matmul。`override/common/token_dispatcher.py` 按 `absorb_router_scores` 决定在专家内还是在合并时加权。检查同一分支只加权一次。另见 [[swiglu-group-接入复盘]]。
 
 ### 3. Prefill 与 Decode
 
@@ -320,7 +327,6 @@ Stage 0 -> Stage 1 -> ... -> Stage N-1
   input_ids / hash expert ids
   position_ids / attention mask
   MTP offsets / target alignment
-  CP compressor boundary state
   cache position / request metadata
 
 最后 stage 额外负责：
@@ -329,9 +335,11 @@ Stage 0 -> Stage 1 -> ... -> Stage N-1
   output projection / loss
 ```
 
+以上是逻辑依赖。torchtitan-npu 的 [PP 重构提交](https://gitcode.com/cann/torchtitan-npu/commit/6e06c187762c66520b45162c2a4e320b36520d38) 将 `hc_head` 放入最后一个主干 block。执行 hash 层所需的 `input_ids` 可经 `extra_kwargs` 提供。压缩器状态通常由所属层维护，CP 边界交换不等于 PP 传参。详见 [[dsv4_pp_hc_head_norm重构_20260529]]。
+
 ### 3. PP+CP 的特别复杂性
 
-CP 让每个 rank 只持有 sequence 的一部分，但 DeepSeek-V4 的 CSA/HCA compressor 又需要跨 rank 传递压缩状态和边界信息。当前仓库的 CP 设计采用 `BoundaryExchange`、AllGatherCompressedKV 以及不同压缩率下的局部窗口处理；这说明 V4 的 CP 不是简单把普通 attention 的 `K/V` 切开。
+CP 让每个 rank 只持有 sequence 的一部分，但 DeepSeek-V4 的 CSA/HCA compressor 又需要跨 rank 传递压缩状态和边界信息。[[DeepSeek-2026 CP 切分设计方案]] 的早期连续分片实现采用 `BoundaryExchange`、AllGatherCompressedKV 以及不同压缩率下的局部窗口处理；后续分段设计另见 [[2026-09-22-compressor-cp-design]]。
 
 工程上必须同时验证：
 
@@ -350,7 +358,7 @@ stage 内：token -> EP experts -> unpermute
 stage 间：hidden streams -> next PP stage
 ```
 
-如果 EP all-to-all 后 token 顺序发生改变，必须在 stage contract 中保存足够的 mapping，避免下一个 stage 或最终 combine 丢失原始 token 顺序。
+按完整 block 切分时，EP 的重排映射只需保留到该 MoE 层完成回传和合并。恢复原 token 顺序后，下一 PP stage 无需接收这份映射。只有把切点放在 dispatch 和 combine 之间，才需另行约定如何取得映射。
 
 ---
 
@@ -436,7 +444,7 @@ HCA/CSA 通过压缩减少 KV，但压缩不是无损存储；indexer top-k 也�
 
 ### 4. PP 对模型结构侵入性更强
 
-普通模型的 stage 边界通常只传 hidden；V4 还可能需要原始 `input_ids`、MTP offset、cache position 和压缩状态。当前仓库已实际遇到：
+主干 stage 通常传递多路 hidden，按需提供 hash 路由输入、MTP offset 或 cache position。早期方案记录的问题和待验证项包括：
 
 - 非首 stage 把 hidden 错当 token id；
 - 最后 stage 漏掉 `hc_head`；

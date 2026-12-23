@@ -2,7 +2,7 @@
 
 本方案在不修改 CANN 算子接口的前提下，为 DeepSeek-V4 的融合 compressor 增加上下文并行（Context Parallelism，CP）支持。推荐复用现有 CP plan，先交换压缩所需的原始输入行，再将每段完整块区间打包成独立序列，调用现有 CANN compressor；保留压缩块归属、norm、RoPE、容器打包和下游注意力通信。
 
-本文是设计稿，尚未实现或通过 NPU 验证。代码依据为本仓 `d58c937`，包含 PR #878 的合入提交 `60dd5c2`。用户已确认实现边界为「优先仅修改 torchtitan-npu，保留现有算子接口」。首期训练实现以原生 CompressorGrad 可用的设备为前提；不同硬件的边界见第 2 节。
+本文是设计稿，尚未实现或通过 NPU 验证。代码依据为 `cann/torchtitan-npu` 的 `d58c937`（下文“本仓”均指该源码仓库），包含 PR #878 的合入提交 `60dd5c2`。用户已确认实现边界为「优先仅修改 torchtitan-npu，保留现有算子接口」。首期训练实现以原生 CompressorGrad 可用的设备为前提；不同硬件的边界见第 2 节。
 
 ## 1. 方案选择
 
@@ -43,16 +43,16 @@
 
 ## 3. 当前实现与复用边界
 
-当前融合入口 [AscCompressor.forward](../../../torchtitan_npu/override/deepseek_v4/compressor/ascendc.py) 在发现 `window` 或 `plan.exchange` 后直接抛异常。其输入是本地 `x`，而 CANN 接口预期的是每条序列具有完整压缩历史的输入流。
+当前融合入口 [AscCompressor.forward](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/override/deepseek_v4/compressor/ascendc.py) 在发现 `window` 或 `plan.exchange` 后直接抛异常。其输入是本地 `x`，而 CANN 接口预期的是每条序列具有完整压缩历史的输入流。
 
-当前参考 [Compressor._forward](../../../torchtitan_npu/models/deepseek_v4/compressor.py) 采用：
+当前参考 [Compressor._forward](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/models/deepseek_v4/compressor.py) 采用：
 
 ```text
 本地 x → wkv / wgate 投影 → 两次 dispatcher.gather
        → 分块与 overlap → softmax pooling → norm → RoPE
 ```
 
-已有 [build_cp_plan 与 CPTokenDispatcher](../../../torchtitan_npu/models/deepseek_v4/token_dispatcher.py) 已经提供所需几何与通信契约：
+已有 [build_cp_plan 与 CPTokenDispatcher](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/models/deepseek_v4/token_dispatcher.py) 已经提供所需几何与通信契约：
 
 | 字段或组件 | 现有职责 | 本方案处理 |
 | --- | --- | --- |
@@ -64,21 +64,21 @@
 | `cmp_k_global_gather_indices` | 从 all-gather 容器中取出各段所需的文档前缀块 | 不变 |
 | `cu_seqlens_cmp_k`、`block_remainder` | 下游注意力可见前缀的边界与余数 | 不可用作新 compressor 输入边界 |
 
-现有 [CP 指南](../../feature_guides/deepseek_v4_cp.md) 中的「融合路径」主要指稀疏注意力融合，当前 compressor 本身仍可采用参考实现。功能合入后需要区分这两个融合层次，更新通信次数和输入载荷说明。
+现有 [CP 指南](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/docs/feature_guides/deepseek_v4_cp.md) 中的「融合路径」主要指稀疏注意力融合，当前 compressor 本身仍可采用参考实现。功能合入后需要区分这两个融合层次，更新通信次数和输入载荷说明。
 
 ## 4. 核心算法：将计划块区间作为独立输入序列
 
 ### 4.1 构造合法的融合算子输入
 
-对某 rank 的第 `s` 个文档片段，沿用 `_block_range` 已经给出的压缩区间：
+对某 rank 的第 `s` 个文档片段，先取 `_block_range` 返回的 `(A_s, B_s, strip_s)`，再按 `build_cp_plan` 的规则向下对齐终点：
 
 ```text
-[A_s, E_s)，E_s 为完整块终点
+[A_s, E_s)，E_s = (B_s // r) * r
 L_s = E_s - A_s
 N_s = L_s / r
 ```
 
-仅保留 `L_s > 0` 的区间。`A_s` 和 `E_s` 均按压缩比 `r` 对齐，区间包含现有计划需要的前驱借入块与跨 rank 块尾。
+仅保留 `L_s > 0` 的区间。无块时可能有 `A_s = B_s` 且 `E_s < A_s`，要先跳过，再计算块数和累积长度。`A_s` 和 `E_s` 均按压缩比 `r` 对齐，区间包含现有计划需要的前驱借入块与跨 rank 块尾。
 
 执行一次：
 
@@ -107,7 +107,8 @@ cache_mode    = 1
 每个区间被当作独立序列，从局部位置 0 开始压缩：
 
 - `A_s=0` 时，区间从真实文档首块开始，首块没有前驱，算子的序列起点处理正好符合要求。
-- `A_s>0` 时，首个计划块是借入源。其池化输出缺少更早的前驱，可以不等于全局同名块；现有 `compressed_rows` 会删除该输出。其 token 投影仍为下一块提供真实 overlap 数据，因此后续保留块正确。
+- 对 ratio 4 的 overlap 路径，`A_s>0` 时首个计划块是借入源。其池化输出缺少更早的前驱，可以不等于全局同名块；现有 `compressed_rows` 会删除该输出。其 token 投影仍为下一块提供真实 overlap 数据，因此后续保留块正确。
+- 对 ratio 128，块间没有 overlap 依赖。两种 ratio 都以 `strip_s` 判定是否剥离首块，不能只看 `A_s`。例如片段从文档第 2 块开始时，借入第 1 块后 `A_s=0`，仍有 `strip_s=1`。
 - APE 是块内位置偏置，`A_s` 按 `r` 对齐后，重置局部序列位置不会改变块内偏置索引。
 - RoPE 保留真实文档位置，由 `plan.block_positions` 单独提供。
 
@@ -330,7 +331,8 @@ Indexer 的 `x` 在所有 rank 都 detached 时不要求沿输入交换回传梯
 | TND 输出 padding 为 NaN | 只消费 `N_plan` 个有效输出 |
 | 本地无块但需要发送数据 | forward 不跳 collective，backward 能收到远端输入梯度 |
 | Indexer detached 输入、部分参数冻结 | 主干输入无 Indexer 梯度；应训练参数梯度与 oracle 对齐 |
-| 所有参数冻结或 no-grad | 不请求无用反向缓存 |
+| 所有参数冻结、主分支输入仍需梯度 | 保留反向缓存，验证输入梯度及其跨 rank 回传 |
+| 输入和全部参数均不需要梯度，或处于 no-grad | 不请求无用反向缓存 |
 
 计划字段、索引、选择结果要求精确相等；使用相同数学运算的 CPU FP64 小规模 VJP 对比采用 `rtol=1e-10, atol=1e-12` 作为验收目标。若重排后的规约次序使该阈值失败，必须解释误差来源，不直接放宽以掩盖路由错误。
 
@@ -391,16 +393,16 @@ Indexer 的 `x` 在所有 rank 都 detached 时不要求沿输入交换回传梯
 | 当前 CP plan、dispatcher、融合入口与下游调用方 | `passed`，静态核对 | 依据本仓 `d58c937` |
 | CANN schema、缓存开关、shape 与硬件约束 | `passed`，公开源码核对 | 不代表目标机器已安装相同版本 |
 | 固定 `spmd_types==0.2.1` 的 `local_map` 语义 | `passed`，源码核对 | 其契约只覆盖前向类型 |
-| 文档相对链接、标题、代码块与空白格式 | `passed`，静态检查 | 本地链接目标均存在；无占位内容或尾随空白 |
+| 文档相对链接、标题、代码块与空白格式 | `passed`，静态检查 | 原稿在源码仓库完成检查。转入笔记库后，源码链接按固定提交重建 |
 | CPU UT、NPU 算子、多卡与性能测试 | `not-run` | 本次为设计任务；当前 Python 环境未安装 torch/torch-npu |
 
 实施前需要实测确认的项目已转化为阶段退出条件：目标包内部入口可用性、packed 段与 output padding 的精确契约、Indexer 参数梯度、空 rank 的前反向参与、下游空压缩前缀支持、编译动态 shape，以及整体性能。任何一项失败，都应收窄发布范围或修正对应实现，不能仅移除当前 CP guard 后宣称支持。
 
 参考依据：
 
-- [本仓 CP 功能说明](../../feature_guides/deepseek_v4_cp.md)。
-- [本仓压缩器与 Indexer](../../../torchtitan_npu/models/deepseek_v4/compressor.py)、[CP plan 与 dispatcher](../../../torchtitan_npu/models/deepseek_v4/token_dispatcher.py)、[分片配置](../../../torchtitan_npu/models/deepseek_v4/sharding.py)。
-- [融合 compressor 入口](../../../torchtitan_npu/override/deepseek_v4/compressor/ascendc.py)、[融合 metadata 与注意力](../../../torchtitan_npu/override/deepseek_v4/sparse_attn/ascendc.py)。
+- [本仓 CP 功能说明](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/docs/feature_guides/deepseek_v4_cp.md)。
+- [本仓压缩器与 Indexer](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/models/deepseek_v4/compressor.py)、[CP plan 与 dispatcher](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/models/deepseek_v4/token_dispatcher.py)、[分片配置](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/models/deepseek_v4/sharding.py)。
+- [融合 compressor 入口](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/override/deepseek_v4/compressor/ascendc.py)、[融合 metadata 与注意力](https://gitcode.com/cann/torchtitan-npu/blob/d58c9376abc7ec75be89619d733ec71374ff03a5/torchtitan_npu/override/deepseek_v4/sparse_attn/ascendc.py)。
 - [CANN compressor Python 封装，版本 a3ce3ded](https://gitcode.com/cann/ops-transformer/blob/a3ce3ded570258a3e753b194e16d8e89682fd2db/attention/compressor/torch_extension/compressor.py)。公开 wrapper 的缓存开关及内部 autograd 入口依据此文件；不推定任意运行包都相同。
 - [CANN Compressor 约束](https://gitcode.com/cann/ops-transformer/blob/master/attention/compressor/README.md)、[CompressorGrad 约束](https://gitcode.com/cann/ops-transformer/blob/master/attention/compressor_grad/README.md)，核对日期 2026-09-22。
 - [spmd_types 项目](https://github.com/meta-pytorch/spmd_types)，局部计算接口依据 PyPI 发布的 0.2.1 源码。

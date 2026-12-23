@@ -2,18 +2,22 @@
 title: DeepSeek-V4 与主流大模型架构对比
 type: comparison
 created: 2026-08-15
-updated: 2026-08-15
+updated: 2026-12-23
 tags: [deepseek-v4, MoE, dense-transformer, 模型对比, 分布式]
 sources:
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json
   - https://huggingface.co/docs/transformers/v5.12.0/model_doc/deepseek_v4
   - https://api-docs.deepseek.com/news/news260424/
+  - https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json
   - https://arxiv.org/abs/2412.19437
   - https://docs.pytorch.org/docs/stable/distributed.pipelining.html
 ---
 
 **比较 DeepSeek-V4 时，不能只比较总参数量或单个 benchmark。更有用的比较方式是：它如何分配计算、如何保存上下文、如何路由 token、需要哪些通信，以及这些设计对训练和部署提出什么要求。**
 
-本文把“模型能力”和“系统代价”放在同一张表里。具体得分会随版本、权重、提示词、推理模式、硬件和评测集变化；下表主要比较架构与工程特征。
+下文的适用场景和风险是工程判断。具体得分会随版本、权重、提示词、推理模式、硬件和评测集变化；下表主要比较架构与工程特征。
 
 ---
 
@@ -21,10 +25,10 @@ sources:
 
 | 模型类别 | 核心取舍 | 最适合的场景 | 最大风险 |
 | --- | --- | --- | --- |
-| Dense Transformer（Llama/Qwen Dense 等） | 每个 token 经过所有层的完整 FFN，结构简单稳定 | 中小规模部署、生态兼容、可控延迟 | 达到很大容量时每 token 计算和显存线性上涨 |
+| Dense Transformer（Llama/Qwen Dense 等） | 每个 token 经过所有层的完整 FFN，结构简单稳定 | 中小规模部署、生态兼容、可控延迟 | 扩大主干时权重显存和每 token 计算量通常都增加 |
 | 传统稀疏 MoE（Mixtral 等） | 每层只激活少数专家，attention 通常较传统 | 低于同等总容量的激活计算、较容易复用现有框架 | 专家负载不均、跨卡 token 通信、容量因子和 drop 策略 |
-| DeepSeek-V3 | MLA + DeepSeekMoE + MTP + 辅助损失自由负载均衡 | 大容量、较高推理效率、已有成熟开源实现 | 长上下文 attention/缓存仍比 V4 更直接，部署单元较大 |
-| DeepSeek-V4 | 混合注意力 + mHC + MoE + hash routing + MTP | 超长上下文、agent/code、集群级协同优化 | 架构、cache、kernel、并行和调试复杂度最高 |
+| DeepSeek-V3 | MLA + DeepSeekMoE + MTP + 基于偏置的负载均衡 | 大容量、较高推理效率、已有成熟开源实现 | 长上下文 attention/缓存仍比 V4 更直接，部署单元较大 |
+| DeepSeek-V4 | 混合注意力 + mHC + MoE + hash routing + MTP | 超长上下文、agent/code、集群级协同优化 | 混合注意力缓存、稀疏算子和多种并行策略的集成成本高 |
 
 DeepSeek-V4 的优势不是某一个模块单独“击败”所有模型，而是把多个系统层优化组合起来；缺点也正来自同一件事：任何一层的实现不成熟，都会抵消上层的理论收益。
 
@@ -102,13 +106,13 @@ hidden
 
 ## 四、DeepSeek-V3：V4 的上一代基线
 
-DeepSeek-V3 技术报告明确描述了 671B 总参数、37B 每 token 激活参数，并采用 MLA、DeepSeekMoE、辅助损失自由的负载均衡策略和 MTP；它还使用 FP8 训练与系统优化来降低训练成本。[DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
+DeepSeek-V3 技术报告明确描述了 671B 总参数、37B 每 token 激活参数，并采用 MLA、DeepSeekMoE、以专家偏置调整为主的负载均衡策略和 MTP；它还使用 FP8 训练与系统优化来降低训练成本。[DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
 
 ### V3 的主要优点
 
 - MLA 通过低秩联合压缩减少 KV cache；
 - DeepSeekMoE 把总参数容量与每 token 激活量分离；
-- 辅助损失自由的负载均衡减少了额外均衡损失对主目标的干扰；
+- 主要通过调整专家选择偏置做负载均衡，同时保留系数很小的序列级均衡辅助损失，见[技术报告 §2.1.2](https://arxiv.org/html/2412.19437v1#S2.SS1.SSS2)；
 - MTP 为训练和推理提供额外预测信号；
 - 开源代码、训练经验和工具链相对成熟。
 
@@ -134,34 +138,43 @@ DeepSeek-V3 技术报告明确描述了 671B 总参数、37B 每 token 激活参
 
 | 维度 | Dense | 传统稀疏 MoE | DeepSeek-V3 | DeepSeek-V4 |
 | --- | --- | --- | --- | --- |
-| FFN | 每 token 全量激活 | Top-K 专家 | DeepSeekMoE Top-K | shared + routed experts |
+| FFN | 每 token 全量激活 | Top-K 专家 | [前 3 层 dense](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json)，随后为共享专家和路由专家 | 主干各层均有共享专家和路由专家 |
 | Attention | 常规 full/GQA/MQA | 多为常规 attention | MLA | sliding + CSA + HCA |
 | Residual | 单路残差 | 单路残差 | 单路残差 | mHC 多路 streams |
 | 路由 | 无 | 动态 router | 动态 router + balance | 早期 hash + 后续动态 Top-K |
 | KV/cache | 直接保存 KV 或 GQA 压缩 | 与 attention 方案相关 | MLA latent KV | sliding KV + CSA/HCA compressed cache |
 | 并行通信 | TP/PP/DP | 加 EP all-to-all | TP/PP/EP 等 | PP/TP/CP/EP + cache/sidecar |
-| PP stage 输入 | 通常 hidden | hidden + routing metadata | hidden + MoE metadata | hidden streams + input_ids/MTP/cache sidecars |
+| 主干 PP stage 输入（按完整 block 切分） | 通常 hidden | 通常 hidden | 通常 hidden | 多路 hidden，执行 hash 层时还需可取得 token ID 或专家编号 |
 | 实现复杂度 | 低到中 | 中 | 中到高 | 高 |
+
+[Flash 配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json)的主干前两层仅用滑窗，[Pro 配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json)的前两层采用 HCA。此后两者交替使用 CSA 和 HCA，两类压缩注意力均保留滑窗。两者前三层按 token ID 选专家，[门控权重仍由隐藏状态计算](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py)。
 
 ### V4 的系统执行路径
 
 ```mermaid
 flowchart TD
-    I[input token] --> H[hybrid attention]
+    I[input token] --> EMB[Embedding + 初始化多路残差流]
+    EMB --> A[attn_hc pre + RMSNorm]
+    A --> H[hybrid attention]
     H --> M[mHC multi-stream state]
-    M --> R[MoE router]
+    M --> F[ffn_hc pre + RMSNorm]
+    F --> R[MoE router]
+    I -->|hash 层| R
+    F --> S[shared expert]
     R --> E[expert dispatch]
-    E --> C[shared/routed expert compute]
-    C --> M2[mHC recombination]
-    M2 --> H2[next decoder block]
-    H2 --> O[hc_head + norm + logits]
+    E --> C[路由专家计算及加权合并]
+    C --> SUM[相加]
+    S --> SUM
+    SUM --> M2[ffn_hc post]
+    M2 --> H2{最后一层?}
+    H2 -->|否| A
+    H2 -->|是| O[hc_head + norm + logits]
 
     H -.-> K[compressed cache]
     K -.-> H
     E -.-> N[EP all-to-all]
     N -.-> E
-    H2 -.-> P[PP stage P2P]
-    P -.-> H2
+    M2 -.->|跨 stage 时| P[PP stage P2P]
 ```
 
 ### V4 的主要优势
@@ -177,7 +190,7 @@ flowchart TD
 1. **工程复杂度高**：模型实现、编译器、通信库和推理引擎都必须理解多种状态。
 2. **稀疏通信可能成为瓶颈**：省下的 FFN FLOPs 不一定抵消 EP all-to-all 和负载不均。
 3. **压缩带来信息权衡**：HCA/CSA 的摘要和 Top-K 选择可能损失细粒度远程信息，需要任务级验证。
-4. **PP 侵入性高**：`input_ids`、`hc_head`、MTP offset、compressor state 不能丢在 stage 边界。
+4. **PP 切分需核对数据依赖**：明确 hash 层从哪里取得 token ID、哪一层执行 `hc_head`，开启 MTP 时再核对目标偏移。完整 block 内的路由映射与压缩状态一般保留在所属 stage。
 5. **后端适配成本高**：CSA/HCA、mHC、SwigluGroup、dynamic cache 和低精度需要专门 kernel 与 autograd 测试。
 6. **硬件要求和部署门槛高**：总参数仍然巨大，需要大规模内存、通信和并行编排；“激活参数少”不等于单机可部署。
 7. **结果解释需要谨慎**：发布方能力宣称和实际业务收益之间，还隔着权重版本、推理模式、提示词、工具链和评测设置。

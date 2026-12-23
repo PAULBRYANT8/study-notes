@@ -34,7 +34,7 @@
 
 ### 2.1 两条继承链，通过 Config 和 _owner 关联
 
-工厂 `_get_npu_quantized_module_cls(parent_cls)` 的核心结构如下。此处省略错误检查、类型注解及缓存逻辑：
+工厂 `_get_npu_quantized_module_cls(parent_cls)` 的核心结构如下。此处省略错误检查、Tyro 的 CLI 标注及缓存逻辑：
 
 ~~~python
 parent_config_cls = parent_cls.Config
@@ -42,7 +42,7 @@ parent_config_cls = parent_cls.Config
 class NpuQuantizedModule(parent_cls):
     @dataclass(kw_only=True, slots=True)
     class Config(parent_config_cls):
-        _torchao_npu_config = None
+        _torchao_npu_config: AOBaseConfig | None = None
 
     def __init__(self, config):
         super().__init__(config)
@@ -52,6 +52,8 @@ class NpuQuantizedModule(parent_cls):
             filter_fn=lambda candidate, _fqn: candidate is self,
         )
 ~~~
+
+这里的类型注解不能直接删掉。按 Python 的 [dataclass 字段规则](https://docs.python.org/3/library/dataclasses.html#dataclasses.dataclass)，仅给新名称赋 `None` 会定义类属性，`derive()` 也就无法把它当成目标配置的构造字段传入。
 
 模块类和配置类之间不是继承关系，而是「模块拥有配置类，配置类知道自己要构造哪个模块」的关系：
 
@@ -75,7 +77,7 @@ NpuQuantizedXXX.Config._owner  → NpuQuantizedXXX 模块类
 class NpuQuantized_ClampGroupedExperts(_ClampGroupedExperts):
     @dataclass(kw_only=True, slots=True)
     class Config(_ClampGroupedExperts.Config):
-        _torchao_npu_config = None
+        _torchao_npu_config: AOBaseConfig | None = None
 ~~~
 
 类名中的下划线来自原类名 `_ClampGroupedExperts`。真正决定行为的是继承关系和 `_owner`，不是名称中的 `NpuQuantized` 字符串。
@@ -246,7 +248,7 @@ group_list：各专家 token 分组的累计边界
 
 当前实现还有三个需要区分的边界：
 
-1. [MX wrapper][mx-wrapper] 要求两项都是 `MXQuantizeConfig`，且配置比较结果相等；不是可以任意混配。
+1. [MX wrapper][mx-wrapper] 要求两项都是 `MXQuantizeConfig`，且配置比较结果相等。该版本将 `round_mode` 和 `scale_alg` 标记为 `compare=False`，相等检查不覆盖这两项，排查数值差异时还需单独核对。
 2. [Block wrapper][block-wrapper] 要求权重为 `BlockQuantizeConfig`、激活为 `MXQuantizeConfig`。
 3. Block grouped GEMM 的反向还会用保存的 `config_A` 量化输出梯度 `dY`，所以 `activation_config` 在该实现中的作用不仅限于前向输入。
 
@@ -493,7 +495,7 @@ TrainerEx.__init__()
 9. [block_ops.py][block-ops]：`_BlockFP8QuantGroupedMM`，第 200 行；前向第 244 行、反向第 310 行。
 10. [上游 mx.py][upstream-mx]：动态专家类工厂，第 104 行；converter，第 149 行。
 
-行号对应本文记录的本地源码基线，后续代码变化时以符号名定位为准。
+行号与链接对应本文开头的两个固定提交。若分支已经切换，可在各自源码仓库用 `git show <提交>:<仓库内路径>` 查看当时的实现。
 
 核对范围：
 
@@ -503,17 +505,17 @@ TrainerEx.__init__()
 
 一句话总结：Config 决定构造哪种模块，量化模块在构造时安装 wrapper，ParamSwapConfig 组合权重与激活策略，Block/MX 配置决定具体数值规则，运行时矩阵乘才真正消费这些规则。
 
-[npu-converter]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/interfaces/torchao_converter.py
-[trainer-ex]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/torchtitan_npu/extensions/trainer.py
-[configurable]: /home/zhangwei/下载/NPU/2026_05/torchtitan/torchtitan/config/configurable.py
-[derive]: /home/zhangwei/下载/NPU/2026_05/torchtitan/torchtitan/config/override.py
-[trainer]: /home/zhangwei/下载/NPU/2026_05/torchtitan/torchtitan/trainer.py
-[quant-configs]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/experiments/torchao-npu/torchao_npu/quantization/quant_configs.py
-[param-swap]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/experiments/torchao-npu/torchao_npu/configs/param_swap.py
-[block-wrapper]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/experiments/torchao-npu/torchao_npu/wrapper_tensors/block_wrapper_tensor.py
-[mx-wrapper]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/experiments/torchao-npu/torchao_npu/wrapper_tensors/mx_wrapper_tensor.py
-[block-ops]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/experiments/torchao-npu/torchao_npu/ops/block_ops.py
-[upstream-mx]: /home/zhangwei/下载/NPU/2026_05/torchtitan/torchtitan/components/quantization/mx.py
-[grouped-experts]: /home/zhangwei/下载/NPU/2026_05/torchtitan/torchtitan/models/common/moe.py
-[feed-forward]: /home/zhangwei/下载/NPU/2026_05/torchtitan/torchtitan/models/common/feed_forward.py
-[swiglu-override]: /home/zhangwei/下载/NPU/2026_05/torchtitan-npu/torchtitan_npu/override/deepseek_v4/swiglu_group/__init__.py
+[npu-converter]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/interfaces/torchao_converter.py
+[trainer-ex]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/torchtitan_npu/extensions/trainer.py
+[configurable]: https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/config/configurable.py
+[derive]: https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/config/override.py
+[trainer]: https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/trainer.py
+[quant-configs]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/experiments/torchao-npu/torchao_npu/quantization/quant_configs.py
+[param-swap]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/experiments/torchao-npu/torchao_npu/configs/param_swap.py
+[block-wrapper]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/experiments/torchao-npu/torchao_npu/wrapper_tensors/block_wrapper_tensor.py
+[mx-wrapper]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/experiments/torchao-npu/torchao_npu/wrapper_tensors/mx_wrapper_tensor.py
+[block-ops]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/experiments/torchao-npu/torchao_npu/ops/block_ops.py
+[upstream-mx]: https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/components/quantization/mx.py
+[grouped-experts]: https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/models/common/moe.py
+[feed-forward]: https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/models/common/feed_forward.py
+[swiglu-override]: https://gitcode.com/zhangwei1177/torchtitan-npu_7482/blob/0fd6d7aa0bb43685ce585b36938059c92b7bb518/torchtitan_npu/override/deepseek_v4/swiglu_group/__init__.py

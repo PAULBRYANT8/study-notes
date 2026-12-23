@@ -1,6 +1,9 @@
 记录时间：2026-05-13
 
-本文记录 DeepSeekV4 开启 Pipeline Parallel(PP) 后暴露的两类问题，以及一套可支持任意 `pp` 度数的通用修改方案。当前方案先聚焦 `num_mtp_modules = 0` 的 PP 正确性；`MTP + PP` 需要额外传递 `mtp_input_offsets`，建议作为后续独立改造。
+本文记录 DeepSeekV4 开启 Pipeline Parallel(PP) 后暴露的两类问题，以及一套按层数、`pp` 度数和 schedule 推导切分的早期方案。可用度数受 stage 数、每个 rank 的 stage 数和层数约束。当前方案先聚焦 `num_mtp_modules = 0` 的 PP 正确性；`MTP + PP` 需要额外传递 `mtp_input_offsets`，建议作为后续独立改造。
+
+> [!NOTE] 版本说明
+> 本文保留 2026-05-13 的方案和报错。后续 [合入提交 `6e06c18`](https://gitcode.com/cann/torchtitan-npu/commit/6e06c187762c66520b45162c2a4e320b36520d38) 将 `hc_head` 移入末个主干 block，改用通用 `pipeline_llm`，通过 `extra_kwargs` 注入 `long` 类型的 `input_ids`。下文的定制切分和 FP32 sidecar 是历史设计，后续方案见 [[dsv4_pp_hc_head_norm重构_20260529]]。
 
 ## 1. 问题背景
 
@@ -33,7 +36,7 @@ pipeline_parallel_schedule = "Interleaved1F1B"
 num_mtp_modules = 0
 ```
 
-该 schedule 下实际会有 4 个 virtual stages。日志中可见：
+本例按每个 rank 两个 virtual stages 配置，共有 4 个 virtual stages。日志中可见：
 
 ```text
 stage_idx 1: ['layers.1', 'layers.2']
@@ -221,6 +224,8 @@ def pipeline_deepseek_v4(
         model_parts[i] = model_part
         stages[i].submod = model_part
 
+    has_first_stage = any(stage.is_first for stage in stages)
+    has_last_stage = any(stage.is_last for stage in stages)
     pp_schedule = build_pipeline_schedule(job_config, stages, loss_fn)
     return pp_schedule, model_parts, has_first_stage, has_last_stage
 ```
@@ -311,10 +316,18 @@ def _get_num_virtual_stages(
         stages_per_rank = 1 if is_single_stage_schedule else 2
         return parallel_dims.pp * stages_per_rank
 
+    if layers_per_stage <= 0:
+        raise ValueError("layers_per_stage must be positive")
     num_virtual_stages = math.ceil(
         (num_layers + input_weight + output_weight) / layers_per_stage
     )
-    stages_per_rank = num_virtual_stages // parallel_dims.pp
+    stages_per_rank, remainder = divmod(num_virtual_stages, parallel_dims.pp)
+    if remainder or stages_per_rank < 1:
+        raise ValueError("Virtual stages must divide evenly across PP ranks")
+    if is_single_stage_schedule and stages_per_rank != 1:
+        raise ValueError("Single-stage schedules require one stage per rank")
+    if not is_single_stage_schedule and stages_per_rank < 2:
+        raise ValueError("This multi-stage design needs at least two stages per rank")
     return num_virtual_stages
 ```
 
@@ -334,7 +347,7 @@ multi-stage schedule，例如 pipeline_parallel_schedule = "Interleaved1F1B":
 stages_per_rank = num_virtual_stages // parallel_dims.pp
 ```
 
-反推出每个 PP rank 承载几个 virtual stages。
+反推出每个 PP rank 承载几个 virtual stages。先检查能够整除，再检查对应 schedule 是否允许该数量。例如 5 个 stage 分给 2 个 rank 时，整除会得到 2 并遗漏一个 stage，必须先拒绝这一配置。
 
 module fqn 的生成代码应体现 DeepSeekV4 的特殊尾部模块：
 
@@ -371,6 +384,8 @@ def generate_deepseek_v4_fqn_per_model_part(
         else:
             remaining_layers_for_stage = effective_layers_for_stage
 
+        if remaining_layers_for_stage < 0:
+            raise ValueError("Stage capacity is smaller than its fixed module weight")
         for _ in range(remaining_layers_for_stage):
             if current_layer < num_layers:
                 stage_modules.append(f"layers.{current_layer}")
@@ -384,7 +399,7 @@ def generate_deepseek_v4_fqn_per_model_part(
     return module_names_per_stage
 ```
 
-上面的切分方式会把 `tok_embeddings` 视为 first_stage 的一个权重，`hc_head/norm/output` 视为 last_stage 的一个权重。以 16 层模型为例，当 pp=2，(16 + 1 + 1) // 4 = 4，extra = 2，那么前两个 stage 就会每一个 stage 多一个权重。stage0 包含 `tok_embeddings, layers.0, layers.1, layers.2, layers.3` ，stage1 包含 `layers.4, layers.5, layers.6, layers.7, layers.8` ，stage2 包含 `layers.9, layers.10, layers.11, layers.12` ，stage3 包含 `layers.13, layers.14, layers.15, hc_head, nrom, output` 。
+上面的切分方式会把 `tok_embeddings` 视为 first_stage 的一个权重，`hc_head/norm/output` 视为 last_stage 的一个权重。以 16 层模型为例，当 `pp=2` 且每个 rank 有两个 stage，$(16+1+1)\div 4=4.5$，按整除分配得 4，余数为 2，那么前两个 stage 就会每一个 stage 多一个权重。stage0 包含 `tok_embeddings, layers.0, layers.1, layers.2, layers.3` ，stage1 包含 `layers.4, layers.5, layers.6, layers.7, layers.8` ，stage2 包含 `layers.9, layers.10, layers.11, layers.12` ，stage3 包含 `layers.13, layers.14, layers.15, hc_head, norm, output` 。
 
 这样做比在 toml 中手写 stage 列表更稳。手写方式只能解决某一个固定 `pp/schedule/n_layers` 场景；一旦 `pp=4`、schedule 变化、层数变化，手写列表就会失效。自动生成函数可以保证：
 
@@ -559,10 +574,10 @@ has gradients None and is expecting to send gradients to stage ...
 因此中间 stage 继续转发 sidecar 时不能 `detach()`；last stage 或任意消费 sidecar 但不把 sidecar 作为数值依赖的 stage，需要给 hidden state 增加零值依赖：
 
 ```python
-h = h + input_ids_sidecar.to(dtype=h.dtype).sum() * 0.0
+h = h + (input_ids_sidecar.float().sum() * 0.0).to(h.dtype)
 ```
 
-这不会改变前向数值，但会让 autograd 为 sidecar 生成合法的零梯度，满足 PyTorch 2.10rc2 的 pipeline backward 通信约束。
+要在 FP32 中求和并乘零，最后才转成 `h.dtype`。例如 4096 个值为 100 的 ID 求和得 409600，超出 FP16 的最大有限值 65504。若先转 FP16 再求和，可能得到 `inf`，乘零就会产生 `NaN`。在输入有限且 FP32 求和不溢出的前提下，上式保留零梯度依赖。还要确认 sidecar 在通信和混合精度的输入转换中始终保持 FP32，否则转回 `long` 时可能已经丢失 ID。
 
 对应 helper：
 
@@ -572,7 +587,8 @@ def _attach_pp_sidecar_grad(
 ) -> torch.Tensor:
     if input_ids_sidecar is None or not input_ids_sidecar.is_floating_point():
         return h
-    return h + input_ids_sidecar.to(device=h.device, dtype=h.dtype).sum() * 0.0
+    zero = input_ids_sidecar.to(device=h.device, dtype=torch.float32).sum() * 0.0
+    return h + zero.to(dtype=h.dtype)
 ```
 
 非首 stage 必须校验：
@@ -713,9 +729,11 @@ def _validate_deepseek_v4_stage_modules(
 
     first_stage = module_names_per_stage[0]
     last_stage = module_names_per_stage[-1]
-    if "tok_embeddings" not in first_stage:
+    if first_stage[:1] != ["tok_embeddings"] or first_stage.count("tok_embeddings") != 1:
         raise ValueError(...)
     if any("tok_embeddings" in stage for stage in module_names_per_stage[1:]):
+        raise ValueError(...)
+    if last_stage[-len(output_modules):] != list(output_modules):
         raise ValueError(...)
     if [m for m in last_stage if m in output_modules] != list(output_modules):
         raise ValueError(...)
@@ -881,6 +899,7 @@ present: 本 rank 本 step 是否对该层产生过 DSA loss
 4. 全局使用 `SUM` 聚合：
 
 ```python
+present = present.to(torch.int64)  # 计数需能表示多个 rank，不能用 bool 累加
 dist.all_reduce(values, op=dist.ReduceOp.SUM)
 dist.all_reduce(present, op=dist.ReduceOp.SUM)
 ```
@@ -888,12 +907,15 @@ dist.all_reduce(present, op=dist.ReduceOp.SUM)
 5. 只对 `present > 0` 的层求平均：
 
 ```python
-per_layer_loss = values[valid] / present[valid] / total_acc_steps
-loss = per_layer_loss.mean()
+valid = present > 0
+if valid.any():
+    per_layer_loss = values[valid] / present[valid] / total_acc_steps
+    loss = per_layer_loss.mean()
+else:
+    loss = None  # 全组没有该项指标，跳过记录，避免空张量 mean 产生 NaN
 ```
 
-这里的 `present` 是 layer/rank 级别的存在掩码，不按 microbatch 累加，因此仍需要除以
-`total_acc_steps`。同时 DSV4 的 `layer_id` 是 0-based，保存 tracker 时应使用
+上述平均假定每个有效 rank 都累加了 `total_acc_steps` 次等权且未提前归一化的 loss。若各 rank 的有效次数不同，应按层累计实际次数并同步求和，用总 loss 除以总次数。同时 DSV4 的 `layer_id` 是 0-based，保存 tracker 时应使用
 `tracker["values"][layer_id]`，不能使用 `layer_id - 1`。
 
 ## 8. 验证计划

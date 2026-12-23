@@ -84,6 +84,59 @@ class IntakeTest(unittest.TestCase):
         inbox.finish(key, None, '仅含会议通知，非文章')
         self.assertFalse(inbox.pending(0))
 
+    def test_unique_short_source_link_closes_item(self):
+        self.article()
+        note = self.complete()
+        path = self.root / note
+        path.write_text(path.read_text().replace('[[raw/新文章]]', '[[新文章|原文]]'))
+        inbox.finish(inbox.pending(0)[0]['id'], note)
+        self.assertEqual(inbox.pending(0), [])
+
+    def test_wrong_directory_in_index_does_not_close_item(self):
+        self.article()
+        note = self.complete()
+        (self.root/'index.md').write_text('[[concepts/demo]]')
+        with self.assertRaises(ValueError):
+            inbox.finish(inbox.pending(0)[0]['id'], note)
+        self.assertEqual(len(inbox.pending(0)), 1)
+
+    def test_source_path_prefix_is_not_a_link(self):
+        self.article()
+        note = self.complete()
+        path = self.root / note
+        path.write_text(path.read_text().replace('[[raw/新文章]]', '[其他](../raw/新文章.pdf.bak)'))
+        with self.assertRaises(ValueError):
+            inbox.finish(inbox.pending(0)[0]['id'], note)
+        self.assertEqual(len(inbox.pending(0)), 1)
+
+    def test_nested_note_uses_its_own_directory_for_markdown_links(self):
+        self.article()
+        original = self.root / self.complete()
+        note = self.root / 'entity/sub/demo.md'
+        note.parent.mkdir()
+        original.rename(note)
+        text = note.read_text().replace('[[raw/新文章]]', '[原文](../raw/新文章.pdf)')
+        note.write_text(text)
+        key = inbox.pending(0)[0]['id']
+        with self.assertRaises(ValueError):
+            inbox.finish(key, 'entity/sub/demo.md')
+        note.write_text(text.replace('../raw/', '../../raw/'))
+        inbox.finish(key, 'entity/sub/demo.md')
+        self.assertEqual(inbox.pending(0), [])
+
+    def test_ambiguous_index_link_needs_a_directory(self):
+        self.article()
+        note = self.complete()
+        (self.root/'concepts').mkdir()
+        (self.root/'concepts/demo.md').write_text('另一篇笔记')
+        key = inbox.pending(0)[0]['id']
+        with self.assertRaises(ValueError):
+            inbox.finish(key, note)
+        for name in ('index.md', 'log.md'):
+            (self.root/name).write_text('[[entity/demo|Demo]]')
+        inbox.finish(key, note)
+        self.assertEqual(inbox.pending(0), [])
+
 
 if __name__ == '__main__':
     unittest.main()

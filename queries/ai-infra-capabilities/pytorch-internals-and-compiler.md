@@ -2,12 +2,15 @@
 title: PyTorch 内部机制与 NPU 编译链
 type: query
 created: 2026-08-31
-updated: 2026-08-31
+updated: 2026-12-23
 tags: [pytorch, dispatcher, aten, dynamo, inductor, torch-compile, npu]
 sources:
   - "[[PyTorch编译问题总结：Dynamo、Inductor与NPU Codegen]]"
   - "[[python-advanced-mechanisms-for-pytorch]]"
   - "[[dtensor-placement]]"
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/compile_fx.py#L3505-L3551
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/compile_fx.py#L3694-L3715
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/codegen/common.py#L842-L876
 ---
 
 # PyTorch 内部机制与 NPU 编译链
@@ -20,7 +23,7 @@ sources:
 Python Module/torch.ops
   → Tensor 与 ATen operator schema
   → Dispatcher / DispatchKey
-  → Autograd 或 Functionalization
+  → 按当前 dispatch key 处理 Autograd 等逻辑，必要时重新分派
   → torch_npu / CPU / 其他 backend kernel
   → runtime、stream、设备执行
 ```
@@ -35,15 +38,22 @@ Python Module/torch.ops
 
 ## `torch.compile` 路径
 
+以下按本地 PyTorch `2.17.0a0`（`1b239e6a4a8`）的常规 Inductor 训练路径核对。Dynamo 把捕获到的 FX 图片段交给选定的后端。训练、推理和导出可以走不同的编译分支。
+
 ```text
 Python 程序
   → TorchDynamo 捕获 FX graph
-  → decomposition / functionalization
-  → AOTAutograd（需要时）
+  → Inductor 初始化设备后端并选取分解表
+  → AOTAutograd 跟踪联合图时做 functionalization，并可按分解表改写算子
+  → 划分前向图与反向图
   → Inductor lowering 与调度
-  → NPU codegen / backend kernel
-  → runtime 编译、缓存和执行
+  → 根据已注册的设备后端生成代码或调用外部 kernel
+  → 编译、缓存和执行
 ```
+
+沿着 [`_compile_fx_main`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/compile_fx.py#L3505-L3551) 阅读时，先看 `init_backend_registration()`，再看 `get_decomp_fn()`。这样厂商后端初始化时注册的分解规则才来得及进入本次分解表。对于已更名、尚无调度实现的 PrivateUse1 后端，[`init_backend_registration`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/codegen/common.py#L842-L876) 会检查设备模块是否提供 `_inductor_backend_init`。实际 NPU 实现仍要查配套的 `torch_npu`。
+
+随后 [`aot_autograd` 调用点](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_inductor/compile_fx.py#L3694-L3715) 一起传入分解表、划图函数、前后向编译器和 `pre_grad_passes` 回调。分解可以发生在联合图跟踪期间，后续还可能有其他图变换。图中保留外部 kernel 调用也不代表 Dynamo 断图。
 
 每次遇到 graph break、fallback、编译失败或性能回退，都记录：触发的 Python 语句、graph 输入约束、decomposition、lowering、生成的 kernel、设备执行和 fallback 代价。
 

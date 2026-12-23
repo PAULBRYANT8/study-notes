@@ -94,7 +94,7 @@ y = y_origin * weight                otherwise
 | group_index | 算子内部的分组信息 | 当前传 None |
 | clamp_limit | 激活前截断阈值 | 有 swiglu_limit 时传 float；无 clamp 时传 -1.0 |
 
-这里的 weight 是 router score，不是 w1、w2、w3 或 w13 参数。
+这里的 weight 是 router score，不是 w1、w2、w3 或 w13 参数。按 [CANN 的参数约束](https://gitcode.com/cann/ops-nn/blob/c38129ea1e58d3c1a035f83f14a8589f288e529e/activation/swiglu_group/README.md)，启用 clamp 需传正数，关闭时传 `-1.0`，不能把 `0` 当作通用关闭值。对于 `[R, 2F]` 输入，权重共有 `R` 个元素。写 PyTorch 参考实现时用 `weight.reshape(R, 1)` 乘 `[R, F]` 激活，避免 `[R]` 沿特征维广播。
 
 ### 1.3 当前不处理空 Tensor
 
@@ -113,7 +113,7 @@ return torch.ops.cann_ops_nn.swiglu_group.default(
 
 - torchtitan-npu 不提供空 Tensor 的 PyTorch 分解回退；
 - 是否支持空输入由所安装的 cann_ops_nn 版本决定；
-- 当前单元测试只验证异常会透传给 CANN，不声称空输入受支持；
+- 当前单元测试只验证 CANN 算子抛出的异常会向上传递，不声称空输入受支持；
 - 如果真实 EP 配置能产生空 routed rows，应在对应环境单独验证，不能从非空训练推断。
 
 ## 2. Converter 顺序与职责
@@ -196,7 +196,7 @@ input_ids
        └─ selected_experts_indices
 ~~~
 
-非 hash 层则通过 router score 的 top-k 得到 selected_experts_indices。
+非 hash 层在可选 `expert_bias` 修正后的分数上做 top-k。两类路由均按选中的编号从原始分数取 `top_scores`，再按配置归一化和缩放，选择用的 bias 不直接计入权重。
 
 无论专家编号来自 tid2eid 还是 top-k，后续 activation 的数学形式都相同。hash
 层的差异属于 router 选择策略，不会要求每层使用不同的 SwiGLU 实现。
@@ -224,8 +224,8 @@ NpuGroupedExperts(
   ├─ activation(h, swiglu_limit, routed_scores)
   └─ GMM-2：w2
 
-npu_moe_token_unpermute
-  └─ top-k 求和并恢复 token 顺序
+npu_moe_token_unpermute(..., None)
+  └─ 恢复各 token 的 top-k 行，再显式 view(...).sum(dim=1)
 ~~~
 
 在这条通用路径中，swiglu_group_activation 可以把 routed_scores 映射为
@@ -233,41 +233,27 @@ SwigluGroup 的 weight。
 
 ### 3.4 DeepSeek-V4 当前专用路径
 
-当前 NpuDeepSeekV4MoE.forward 与通用路径不同。它通过模型自身的 reorderer
-得到排序后的 token 和 score，然后只把 routed_input 与 counts 传给 experts：
+提交 `5a6b658` 有两条容易混淆的路径。判断路由分数在哪里乘，要先看 converter 之后实际执行的是哪个 `forward`。
 
 ~~~text
-router
-  ├─ top_scores
-  ├─ selected_experts_indices
-  └─ num_tokens_per_expert
+启用 npu_moe_dispatch + npu_gmm + npu_swiglu_group
+NpuDeepSeekV4MoE.forward → _npu_moe_forward_for_dsv4
+  └─ router(x, input_ids_flat, bias) → _run_local_experts
+       ├─ 用相同专家顺序重排 token 和 score
+       ├─ experts(routed_input, counts, routed_scores)
+       │    └─ GMM-1 → SwigluGroup(weight=routed_scores) → GMM-2
+       └─ unpermute → 按 top-k 求和，不再乘分数
 
-reorderer
-  ├─ top_scores_experts_sorted
-  └─ token_indices_experts_sorted
-
-routed_input
-  └─ experts(routed_input, num_tokens_per_expert)
-       ├─ GMM-1
-       ├─ SwigluGroup(weight=None)
-       └─ GMM-2
-
-routed_output
-  └─ 乘 top_scores_experts_sorted
-       └─ scatter_add
+未替换的模型 MoE.forward，默认 score_before_experts=False
+router → reorderer → experts(routed_input, counts)
+  └─ 在专家输出上乘 top_scores_experts_sorted → scatter_add
 ~~~
 
-DeepSeek-V4 当前默认 score_before_experts=False，因此 routed score 在专家输出后
-单独相乘。也就是说：
+第一条路径中，DeepSeek-V4 的特殊之处是 router 还接收 token ID。它和通用 NPU MoE 共用 `_run_local_experts`。如果只启用前两个 converter，原生 `_expert_activation` 同样在 GMM-2 前乘分数。共享专家始终不传分数。
 
-- swiglu_group_activation 的统一签名支持 routed_scores；
-- 但当前 DeepSeek-V4 模型路径调用 NpuGroupedExperts 时没有传第三个参数；
-- 因而这条路径中的 SwigluGroup 实际收到 weight=None；
-- 文档不能笼统写成“DeepSeek-V4 已把 routed-score mul 融进 SwigluGroup”。
+在无偏置的下投影中，对一行激活 $h$ 和标量分数 $s$，有 $W_2(sh)=sW_2h$。两种乘法位置在实数运算下等价，低精度转换和舍入顺序仍可能影响输出与梯度。原始模型的 `score_before_experts=True` 会把分数乘到整个专家网络的输入上，跨过了非线性激活，不能用这条等式证明等价。该版本 NPU dispatch 没有按此开关切换分支。
 
-如果后续要把 DeepSeek-V4 的 score 乘法也融合进算子，必须同时审计
-score_before_experts、dispatch/reorder 布局、数值顺序和梯度，不能只在
-swiglu_group.py 内部假设 score 已经传入。
+源码对照见 [转换后的 dispatch](https://gitcode.com/cann/torchtitan-npu/blob/5a6b658575c7667ef771eb3ce4a4cfd98e5d50ee/torchtitan_npu/converters/kernels/moe_dispatch.py#L76-L159)、[未转换的模型 MoE](https://gitcode.com/cann/torchtitan-npu/blob/5a6b658575c7667ef771eb3ce4a4cfd98e5d50ee/torchtitan_npu/models/deepseek_v4/moe.py#L340-L399) 和 [GMM 激活调用](https://gitcode.com/cann/torchtitan-npu/blob/5a6b658575c7667ef771eb3ce4a4cfd98e5d50ee/torchtitan_npu/converters/kernels/gmm.py#L135-L154)。
 
 ## 4. 路由专家的 activation 交接点
 
@@ -472,7 +458,9 @@ y_origin = silu(clamped gate) * clamped up
 y = y_origin * weight
 ~~~
 
-grad_weight 需要未乘 weight 的 y_origin。因此 ops-nn 的 Autograd 实现必须保证：
+若第 $i$ 行的路由分数为 $w_i$，则其梯度要沿特征维求和，$\partial L / \partial w_i = \sum_j (\partial L / \partial y_{ij})\, y_{\mathrm{origin},ij}$。因此即使 $w_i=0$，这行的权重梯度也可能非零。参见 [CANN SwigluGroupGrad](https://gitcode.com/cann/ops-nn/blob/c38129ea1e58d3c1a035f83f14a8589f288e529e/activation/swiglu_group_grad/README.md)。
+
+ops-nn 的 Autograd 实现必须保证：
 
 - weight=None 时，backward 同时收到 y_origin=None；
 - weight 不为 None 时，y_origin 是未加权激活；
@@ -538,8 +526,7 @@ SwigluGroup activation 重新编译。
 
 ### 8.2 selective activation checkpointing
 
-DeepSeek-V4 parallelize 通过是否启用 npu_gmm 判断 grouped-MM 路径，而不是通过
-npu_swiglu_group 判断。原因是：
+这版 DeepSeek-V4 的 `parallelize.py` 仅在选择性 AC、model compile 和 `npu_gmm` 同时启用时，把 grouped-MM 加入额外保存输出的算子集合。是否使用 `npu_swiglu_group` 不影响这个判断，原因是：
 
 - GMM 结构由 npu_gmm 决定；
 - npu_swiglu_group 只改变中间 activation；
@@ -579,7 +566,7 @@ experts 配置；A5/CANN 依赖不进入模型 forward。
 | torchtitan-npu 定义 _NpuSwigluGroup Autograd Function | 直接调用公开 op，Autograd 由 ops-nn 注册 |
 | 调用 swiglu_group_quant_backward | 检查并依赖 swiglu_group_backward |
 | 空 Tensor 走 PyTorch 分解回退 | 当前无特殊分支，交由 CANN 合约处理 |
-| DeepSeek-V4 routed score 一定融合进 SwigluGroup | 当前 DSV4 专用路径在专家输出后单独乘 score |
+| DeepSeek-V4 在 GMM-2 后统一乘分数 | 未转换模型默认后乘。启用三个 converter 后，路由专家在 SwigluGroup 中乘分数 |
 | npu_swiglu_group 同时承担 GMM 与 activation | npu_gmm 管结构，npu_swiglu_group 只选 activation |
 
 ## 11. 当前调用链
@@ -611,8 +598,7 @@ NpuGroupedExperts.forward
             └─ torch._grouped_mm(hidden, w2)
 ~~~
 
-在通用 MoE dispatch 中 routed_scores 可作为 weight 传入；在当前
-NpuDeepSeekV4MoE 路径中 routed_scores 未传入 experts，score 在 GMM-2 后相乘。
+通用 NPU MoE 与 `NpuDeepSeekV4MoE` 都通过 `_run_local_experts` 传入 `routed_scores`，融合激活把它转为连续的 FP32 `weight`。
 
 ### 11.3 共享专家
 
@@ -651,7 +637,7 @@ torchtitan-npu 的 swiglu_group.py 中不再有 backward 方法。
 - shared_experts 类型为 NpuSharedExperts；
 - 共享专家的 _expert_activation_fn 为 swiglu_group_shared_activation；
 - dense feed_forward 未被替换；
-- state-dict key 和参数 identity 保持不变。
+- 以已运行 `npu_gmm` 的模型为基线，追加 `npu_swiglu_group` 前后 state-dict key 和参数 identity 保持不变。`npu_gmm` 自己的 `w1/w3 → w13` 转换另行检查。
 
 ### 12.2 Dispatcher 和 Autograd
 
@@ -688,7 +674,7 @@ pytest -q \
 重点覆盖：
 
 - 参数映射、FLOAT32 weight、contiguous 和 no-clamp sentinel；
-- 直接 op 的 Autograd 行为；
+- 模拟 op 的 Autograd 委托行为，真实 CANN 注册还需实机验证；
 - 空输入异常透传；
 - converter 顺序和 A5 限制；
 - 缺少 dispatcher 时不发生部分注入；
@@ -710,8 +696,7 @@ GMM-1 → SwigluGroup → GMM-2
 w1/w3 matmul → cat → SwigluGroup → w2 matmul
 ~~~
 
-对于 DeepSeek-V4，还应在 GMM-2 之后看到 routed score 乘法；当前不能把这一步的
-存在误判为 SwigluGroup 融合失败。
+对启用三个 converter 的 DeepSeek-V4，检查 `SwigluGroup` 收到的 `weight` 是否与重排后的行一一对应，GMM-2 后不应对同一结果重复加权。只看 kernel 名无法确认可选参数，需同时核对调用参数和数值对照。
 
 反向 kernel 的准确名称以实际 CANN timeline 为准，但 Python/dispatcher 语义应对应
 swiglu_group_backward。

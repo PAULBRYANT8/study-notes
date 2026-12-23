@@ -78,6 +78,26 @@ class ReaderTest(unittest.TestCase):
         with mock.patch.object(papers.subprocess, 'check_output', side_effect=fake):
             self.assertEqual(papers.extract(Path('doc.pdf')), ['first column', 'second'])
 
+    def test_pairing_respects_short_link_boundaries_and_ambiguity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'raw/sub').mkdir(parents=True)
+            (root/'entity').mkdir()
+            (root/'concepts').mkdir()
+            pdf = root/'raw/new.pdf'
+            pdf.touch()
+            note = root/'entity/topic.md'
+            other = root/'concepts/other.md'
+            other.write_text('[[new-version]]')
+            with mock.patch.object(papers, 'ROOT', root):
+                self.assertIsNone(papers.note_path(pdf, 'new'))
+                note.write_text('[[new|原文]]')
+                self.assertEqual(papers.note_path(pdf, 'new'), note)
+                (root/'raw/sub/new.pdf').touch()
+                self.assertIsNone(papers.note_path(pdf, 'new'))
+                note.write_text('[原文](../raw/new.pdf#page=2)')
+                self.assertEqual(papers.note_path(pdf, 'new'), note)
+
     def test_duplicate_identifiers_are_ambiguous(self):
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)
@@ -88,6 +108,11 @@ class ReaderTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     papers.lookup('demo')
                 self.assertEqual(papers.lookup('2026-12-02-demo.pdf').name,'2026-12-02-demo.pdf')
+                (vault/'entity').mkdir()
+                note = vault/'entity/demo.md'
+                note.write_text('[[raw/2026-12-01-demo]]')
+                self.assertEqual(papers.note_path(papers.lookup('2026-12-01-demo.pdf'), 'demo'), note)
+                self.assertIsNone(papers.note_path(papers.lookup('2026-12-02-demo.pdf'), 'demo'))
 
 
 if __name__ == '__main__':

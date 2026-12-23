@@ -4,6 +4,8 @@
 
 这份笔记按主题整理本次会话，重点记录：不熟悉的术语、反复追问的原因、帮助理解的小例子，以及后来修正过的结论。代码路径和执行顺序以会话核对时的版本为背景；后续重构可能改变路径或行为。
 
+可对照 `torchtitan-npu` 的 `74e7443`（`override/common/swiglu_group/ascendc.py`、`interfaces/torchao_converter.py` 和 `ops/ascendc/grouped_mm.py`，其中 `override/`、`ops/` 位于 `torchtitan_npu/` 下）及上游 [TorchTitan 的 checkpoint 加载与保存逻辑](https://github.com/pytorch/torchtitan/blob/b175497ea3502388bb9513391810a86ca46dbfa8/torchtitan/components/checkpoint.py)。本次用两个独立的输入投影，和 [[deepseek-v4#Q004：路由专家和共享专家在 profiling 上怎么区分|早期 w13 路径]] 的 GMM 次数不同。
+
 ## 一、这次主要在解决什么问题？
 
 主线是为 DeepSeek-V4 接入 `swiglu_group` 融合激活，并让低精训练下的路由专家使用它。围绕这条主线，讨论了：
@@ -91,7 +93,7 @@ y = torch.cat((y0, y1), dim=0)
 | F | FFN 中间隐藏维度 |
 | R | 当前本地专家输入中路由后的 token 行数 |
 
-R 不等于某一个专家的 token 数。各专家的数量在 `counts` 中，总和通常构成本次输入的 R。各专家分配不均，不代表 R 在所有并行配置下都一定动态；跨 rank 路由等路径才可能让本地 R 依赖运行时数据。
+R 表示所有本地专家接收的总行数，只有一个专家收到全部行时才等于该专家的 token 数。各专家的数量在 `counts` 中，总和通常构成本次输入的 R。各专家分配不均，不代表 R 在所有并行配置下都一定动态；跨 rank 路由等路径才可能让本地 R 依赖运行时数据。
 
 ## 三、重点二：shape、stride 和“连续”到底是什么意思？
 
@@ -124,7 +126,7 @@ stride 的单位是**元素个数**，不是字节。数据类型的每元素字
 第 1 行   g10 g11 g12     u10 u11 u12
 ```
 
-整个 packed 的 shape 是 `[2,6]`，stride 是 `(6,1)`。
+这里假设传给 `cat` 反向的 `dpacked` 是普通连续张量，shape 为 `[2,6]`，stride 为 `(6,1)`。前向 `packed` 连续本身并不保证上游传回的梯度也连续。
 
 `cat` 反向把它沿最后一维切开。gate 对应的视图：
 
@@ -398,7 +400,7 @@ ProfilerStep（若代码在此调用 profiler.step()）
 
 分布式日志中的 `Root Cause (first observed failure)` 是首先观察到的 worker 失败记录。`ChildFailedError`、其他 rank 退出及通信异常可能是连带结果，不一定各自是根因。
 
-## 十二、重点五：保存权重、加载权重和完整断点续训
+## 十一、重点五：保存权重、加载权重和完整断点续训
 
 这部分发生了多次追问和两次实际报错，必须区分清楚。
 
@@ -438,7 +440,9 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5.sh \
     --debug.deterministic
 ```
 
-`interval=1000` 避免前 20 步中途保存完整状态；正常到达最后一步仍按最后一步策略保存。仅保存模型时还可能按 `export_dtype` 转换导出 dtype，它与完整训练状态保存不同。
+在 `enable_first_step_checkpoint=False`（默认）且未触发其他强制保存条件时，`interval=1000` 避免前 20 步中途保存完整状态；正常到达最后一步仍按最后一步策略保存。仅保存模型时还可能按 `export_dtype` 转换导出 dtype，它与完整训练状态保存不同。
+
+上游这版从输出目录自动恢复非零 step 时会请求完整训练状态。若 `step-20` 只保存了权重，直接使用 `--checkpoint.load-step 20` 可能因缺少优化器等状态失败。要保留优化器和进度，第一次就需用 `--checkpoint.no-last-save-model-only`，第二次从原目录恢复，累计训练到第 70 步才是再跑 50 步，学习率计划也应按目标总步数设置。
 
 第二次从该权重开始新任务，再训练 50 step，不保存：
 
@@ -472,7 +476,7 @@ CKPT_SAVE_LOAD_PATH="..." bash script.sh ...
 # 不应把它们直接连成：export CKPT_SAVE_LOAD_PATH="..." bash script.sh ...
 ```
 
-## 十四、复习时最值得记住的十句话
+## 十二、复习时最值得记住的十句话
 
 1. **cat 的是 gate/up 激活，不是 W1/W3 权重。**
 2. **shape 是逻辑大小，stride 是存储寻址步长。**

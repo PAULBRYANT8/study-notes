@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from urllib.parse import unquote
 
+from papers import source_link
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = HERE / 'initial-raw.json'
@@ -62,11 +64,15 @@ def validate(note, source):
             re.search('^' + field + ':', header, re.M)
             for field in ['title', 'type', 'created', 'updated', 'tags', 'sources']):
         raise ValueError('缺少规范的元数据或笔记正文。')
-    ref = Path(source).with_suffix('').as_posix()
-    link = r'\[\[' + re.escape(ref) + r'(?:' + re.escape(Path(source).suffix) + r')?(?:[\]|#])'
-    if not re.search(link, text, re.I) and ('../' + source) not in unquote(text):
+    if not source_link(ROOT, Path(source), path.parent).search(unquote(text)):
         raise ValueError('笔记未链接这份原文。')
-    target = r'\[\[(?:[^|\]\n]+/)?' + re.escape(path.stem) + r'(?=[\]|#])'
+    ref = path.resolve().relative_to(ROOT).with_suffix('').as_posix()
+    names = [ref]
+    sections = ('entity', 'concepts', 'comparisons', 'queries', 'raw', 'work', '个人学习笔记', 'docs')
+    if not any(p.name == path.name and p != path.resolve()
+               for section in sections for p in (ROOT/section).rglob('*.md')):
+        names.append(path.stem)
+    target = r'\[\[(?:' + '|'.join(map(re.escape, names)) + r')(?=[|#]|\]\])'
     for name in ('index.md', 'log.md'):
         if not re.search(target, (ROOT/name).read_text(encoding='utf8')):
             raise ValueError(f'{name} 中未发现这篇笔记的双链。')

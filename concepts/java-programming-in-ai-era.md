@@ -2,7 +2,7 @@
 title: AI 编程时代的 Java 必备知识与工程能力
 type: concept
 created: 2026-08-15
-updated: 2026-08-15
+updated: 2026-12-23
 tags: [java, ai编程, 后端, 工程能力, 架构, 学习路线]
 sources:
   - https://www.oracle.com/java/technologies/java-se-support-roadmap.html
@@ -152,18 +152,18 @@ Maven 官方文档把依赖机制、传递依赖、依赖范围和 BOM 都作为
 
 ### 3. Spring 生态的必备主干
 
-Spring 不是“会写几个注解”就算掌握。需要理解这些机制：
+阅读 Spring 项目时，先确认请求经过哪些代理、事务何时开始、哪些异常会触发回滚。
 
 - IoC 容器、Bean 生命周期、构造器注入、作用域和条件装配；
 - Spring Boot 自动配置、配置绑定、profile、启动失败诊断和 Actuator；
 - Spring MVC 的请求映射、参数绑定、校验、异常处理和过滤器链；
 - WebFlux 的非阻塞模型，以及为什么不能把普通阻塞 JDBC 代码直接塞进事件循环；
-- `@Transactional` 的代理边界、自调用失效、传播行为、隔离级别和异常回滚规则；
+- `@Transactional` 的代理边界、传播、隔离和回滚。默认代理模式下，`this.save()` 绕过代理，`save` 自己声明的 `REQUIRES_NEW` 不会开启新事务。若调用方已有事务，方法体仍可能在原事务中执行。见 [Spring 事务注解说明](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html)。
 - Spring Data/JDBC/JPA 的查询、持久化上下文、懒加载、N+1、批量写入和锁；
 - Spring Security 的认证、授权、过滤器链、CSRF、会话/JWT/OAuth2 基本边界；
 - 配置、日志、健康检查、指标、追踪、优雅停机和外部化密钥。
 
-Spring Framework 6 及以后要求 Java 17+；Spring Boot 的具体最低 JDK、Spring Framework、Maven/Gradle 版本会随 Boot 大版本变化，建立项目时必须查看目标版本的官方兼容矩阵，而不能凭旧教程配置。
+Spring Framework 6 的最低版本是 Java 17。Spring Boot 的具体最低 JDK、Spring Framework、Maven/Gradle 版本会随 Boot 大版本变化，建立项目时必须查看目标版本的官方兼容矩阵，而不能凭旧教程配置。
 
 ---
 
@@ -285,7 +285,7 @@ Spring Framework 6 及以后要求 Java 17+；Spring Boot 的具体最低 JDK、
 - 参数校验、SQL 参数化、输出编码、文件路径和 SSRF 防护；
 - 密钥使用环境变量/密钥管理系统，不能写进代码、日志或 prompt；
 - 依赖漏洞、镜像漏洞、许可证和供应链来源；
-- 密感数据分级、脱敏、加密、保留周期和审计；
+- 敏感数据分级、脱敏、加密、保留周期和审计；
 - 限流、资源配额和请求体大小，防止“合法请求”拖垮系统；
 - 参照 OWASP Top 10 做威胁建模和上线前检查，而不是只等扫描器报警。
 
@@ -310,10 +310,13 @@ Spring Framework 6 及以后要求 Java 17+；Spring Boot 的具体最低 JDK、
 ```text
 背景：这是一个 Java/Spring Boot 模块化单体，使用 PostgreSQL 和 Redis。
 目标：新增“创建订单”用例。
-业务规则：同一幂等键只能成功一次；库存不足返回明确错误；订单和扣库存必须在同一事实边界内。
-接口：POST /orders，请求/响应 JSON 结构如下……
+业务规则：同一租户内，同一幂等键至多创建一笔订单并扣一次库存。订单和扣库存使用同一个数据库事务。
+接口：POST /orders，租户取自已认证上下文，幂等键由 Idempotency-Key 请求头传入。
+请求示例：{"sku":"A123","quantity":2}
+成功示例：{"orderId":"O123","status":"CREATED"}
+重复请求：同键同参数返回已创建的订单，同键不同参数返回冲突。
 约束：遵循现有包结构和异常格式；不能引入新依赖；金额使用 BigDecimal。
-失败语义：数据库冲突、库存不足、下游超时分别如何返回。
+失败语义：数量非正返回 400，库存不足或幂等键冲突返回 409。响应超时时客户端用原键重试。
 验收：列出测试场景，包含重复请求、并发扣库存、事务回滚和非法参数。
 交付：先给设计和改动文件列表，确认后再逐文件实现。
 ```

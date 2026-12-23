@@ -10,12 +10,14 @@
 
 ### 1.1 DeepSeek-V4 为什么需要 Partial RoPE
 
-RoPE（Rotary Position Embedding）通过对 Query、Key 的特征维度做二维旋转，把位置信息编码进 Attention。若把相邻两个元素记为 `(a, b)`，旋转可简化表示为：
+RoPE（Rotary Position Embedding）通过对 Query、Key 的特征维度做二维旋转，把位置信息编码进 Attention。若把相邻两个元素记为 $(a, b)$，旋转角为 $\theta$，则
 
-```text
-a' = a * cos - b * sin
-b' = a * sin + b * cos
-```
+$$
+\begin{aligned}
+a' &= a\cos\theta - b\sin\theta,\\
+b' &= a\sin\theta + b\cos\theta.
+\end{aligned}
+$$
 
 常规 RoPE 会旋转整个 head dimension。DeepSeek-V4 的一些 Attention、Indexer 和 Compressor 路径只旋转最后一部分维度，因此代码以 `partial_slice=[start, end]` 指定需要旋转的区间：
 
@@ -141,7 +143,7 @@ DeepSeek-V4 模块名前缀拦截，算子的适用范围由绑定契约决定�
 - DeepSeek-V4 默认 converter 列表继续使用 `npu_rope`。
 - 在 Ascend 950 上使用新算子时，在现有 converter 列表中**追加** `npu_rope_inplace_partial`。
 - 运行环境需要安装与 CANN 配套、包含 `inplace_partial_rotary_mul` 及其反向实现的 `ops-transformer`。
-- 当前仓库 `master` 配套表使用
+- 本文记录时的 `master` 配套表使用
   [`9.2.0_daily0725`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/legacy/20260725000025310/)
   CANN daily 包；具体版本始终以 `docs/user-guides/installation.md` 的最新配套表为准。
 
@@ -232,6 +234,8 @@ npu_apply_rotary_emb_partial_complex_(
 0 <= start <= end <= x.shape[-1]
 ```
 
+`[start, end)` 左闭右开，interleave 按相邻元素成对旋转，所以 `end - start` 必须为偶数。按 [CANN 9.2.X 公开接口](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/API/aolapi/context/ops-transformer/torchapi_inplace_partial_rotary_mul.md)，`x` 的最后一维也须为偶数且不超过 1024，输入需连续，零宽区间不执行旋转。该文档还列出 A2/A3 支持，本文 A5 限制来自 `ef6102f` 的 converter，历史 daily 包的实际能力须以配套版本为准。
+
 融合入口只接受预计算实数 cache，要求形状为
 `[2, cache_seq_len, end - start]`，且 dtype 为 `float32`。该格式是当前支持路径的内部
 不变量，由 `_select_precomputed_rope_cache()` 的断言 fail-fast；complex cache 不再支持。
@@ -250,7 +254,7 @@ rope_cache_local = freqs_cis.to_local() if isinstance(freqs_cis, DTensor) else f
 
 #### 第三步：检查 autograd leaf
 
-PyTorch 不允许直接原地修改一个需要梯度的 leaf Tensor。因此入口会显式拒绝这种输入：
+PyTorch 在启用梯度记录时不允许直接原地修改一个需要梯度的 leaf Tensor。因此入口会显式拒绝这种输入：
 
 ```python
 if x_local.requires_grad and x_local.is_leaf:
@@ -272,12 +276,12 @@ local Tensor。随后 CANN 算子按四维形式处理输入，
 | TND Attention | `[T, N, D]` | `[1, T, N, D]` |
 | TND Compressor | `[T, D]` | `[1, T, 1, D]` |
 
-是否按 TND 解释，取决于 `positions` 的元素数量是否与 `x.size(0)` 匹配。
+在 `ef6102f` 中，只有 `positions` 为 `[T]` 或 `[1,T]`，且 `T == x.size(0)` 时，二维和三维输入才进入 TND 分支。否则三维输入按 `[B,S,D]` 处理，二维输入报错。三维输入若恰好 `B == S`，单凭一维位置长度可能误判布局，调用方需核对。
 
 #### 第五步：选择当前位置的预计算 cache
 
 `_select_precomputed_rope_cache()` 接收
-`[2, cache_seq_len, rotary_dim]` 的 `float32` Tensor，第 0、1 维切片分别为 interleave
+`[2, cache_seq_len, rotary_dim]` 的 `float32` Tensor，沿第 0 维取 `cache[0]` 和 `cache[1]`，分别得到 interleave
 格式的 cos、sin。`positions is None` 时直接取前 `seqlen` 个位置；传入 `positions` 时按
 位置索引 cache；二维 `positions` 使用第一行，符合当前融合 RoPE 对 batch 间共享位置的
 约束。
@@ -305,7 +309,8 @@ batch 和 head 广播维。这样每次 partial RoPE 调用不再重复执行 re
 `float32` 和连续内存格式：
 
 ```text
-cache: [2, S, D] → unbind → [S, D] → [1, S, 1, D] float32 contiguous
+R = end - start（旋转宽度，可小于完整头维 D）
+cache: [2, S, R] → unbind → 各 [S, R] → 各 [1, S, 1, R] float32 contiguous
 ```
 
 #### 第七步：调用 CANN 原地算子
@@ -322,7 +327,7 @@ inplace_partial_rotary_mul(
 
 算子直接更新 `x_for_op[..., start:end]`。`x_for_op` 要么就是 `x_local`，要么是由 `x_local` 通过 `unsqueeze` 得到的 view；两者共享底层数据，所以更新会反映到原输入。
 
-函数最终返回原来的 `x`，而不是创建一个完整的新输出 Tensor：
+CANN 接口原地写入，返回值为 `None`。外层 Python 函数随后返回原来的 `x`：
 
 ```python
 return x
@@ -383,7 +388,7 @@ class NpuInplacePartialRoPEConverter(ModelCustomConverter):
 5. 最后在 `convert()` 内对这个模型模块执行精确 `setattr`，并保证重复执行 converter 时幂等。
 
 `_enable_inplace_partial_rope()` 同样只有一个调用点，当前实现已将其内联到 converter。
-平台校验仍保留为独立函数，因为它表达的是明确、可单独理解的硬件约束，而不是简单透传。
+平台校验仍保留为独立函数。这里的幂等性只说明重复启用不会重复替换。`setattr` 改的是模块级绑定，同一进程中复用该模块的其他实例也会看到变化。关闭 converter 不会还原已有绑定，做对照测试时要恢复原绑定或使用独立进程。
 
 当前实现不检查 `torchtitan_npu.models.deepseek_v4` 模块名前缀。DeepSeek-V4 是首个
 提供该绑定的模型；未来其他模型只要采用相同五参数调用契约，也可以由同一 converter
@@ -557,7 +562,7 @@ DeepSeek-V4 forward
 
 #### Full RoPE
 
-Full RoPE 对一个 attention head 的全部旋转维度执行位置旋转。
+Full RoPE 对一个 attention head 的整个特征维度执行位置旋转。
 
 #### Partial RoPE
 
@@ -606,7 +611,7 @@ view 是“用另一套元数据解释同一块底层数据”的 Tensor。常�
 
 view 的优点是不需要复制数据；代价是它与 base Tensor 存在别名关系，任何原地写入都可能同时影响 base 和其他 view。
 
-需要特别注意：不能简单地把 `to_local()` 等同于报错中的 view。此前错误里的 `UnsqueezeBackward0` 明确指向 `unsqueeze()` 产生的 view；`to_local()` 负责取得 DTensor 的本地分片，是另一层边界。
+报错里的 `UnsqueezeBackward0` 表明当前 view 来自 `unsqueeze()`，还应追溯其 base。对照本地 PyTorch `2.17.0a0`（`1b239e6a4a8`），开启梯度记录时，[`to_local()`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/_api.py#L685-L720) 会经过 [`_ToTorchTensor.forward`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/_api.py#L106-L122)，用 `view_as` 返回共享存储的视图。关闭梯度记录时，普通 DTensor 直接返回内部本地张量。若输入还带有 `nn.Parameter` 标记，当前实现可能另建视图来保留该标记。这几条路径都不能把 `to_local()` 当作独立拷贝。
 
 ### A.4 什么是 in-place 操作
 
@@ -618,7 +623,7 @@ in-place 操作直接修改输入 storage，PyTorch 中通常以下划线结尾�
 - 对切片赋值；
 - 本次使用的 `inplace_partial_rotary_mul`。
 
-PyTorch 为 Tensor storage 维护 version counter。每次原地修改都会增加版本号。autograd 在反向传播时会检查保存的 Tensor 版本，防止使用已经被意外改写的数据计算梯度。
+PyTorch 把 version counter 保存在 `TensorImpl` 中。普通 view 与 base 共享计数器，仅共享 storage 并不能保证共享计数器。框架记录到的原地修改会增加版本号，Autograd 取回为反向保存的张量时会检查版本。自定义 `autograd.Function` 原地改写输入时需调用 `ctx.mark_dirty`，直接通过指针写入的外部内核也要确保框架知道这次修改。详见 [TensorImpl 的版本计数说明](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/c10/core/TensorImpl.h#L327-L356) 和 [PyTorch `increment_version`](https://docs.pytorch.org/docs/2.14/generated/torch.autograd.graph.increment_version.html)。
 
 ### A.5 autograd 图中的“边”是什么
 
@@ -630,15 +635,9 @@ base --LinearBackward--> x --UnsqueezeBackward--> x_view --CustomBackward--> out
 
 所谓“一条 autograd 边”，可以理解为反向传播时从一个梯度节点到前一个节点的依赖关系。
 
-问题不是 PyTorch“不知道两条边谁先执行”。PyTorch知道图的拓扑顺序。真正的冲突是：
+普通 non-leaf 张量的 view 在满足约束时可以原地更新。若 view 来自自定义 `autograd.Function`（包括原样返回输入），再对它或它的派生 view 原地写入，更新 view 的反向历史可能覆盖自定义 backward，PyTorch 会拒绝这类修改。多输出 view、需梯度的 leaf 的 view 等也有各自的限制。
 
-1. `unsqueeze()` 产生了共享 storage 的 view；
-2. 自定义 `autograd.Function` 又原地修改这个 view；
-3. 为正确处理普通 view+in-place，PyTorch 可能需要重建或调整 view 的反向历史；
-4. 这种调整可能覆盖自定义 Function 自己声明的 backward 语义；
-5. PyTorch 无法证明这样做一定正确，因此直接禁止该组合。
-
-这就是下面这类错误的含义：
+以下片段只定位到被修改的 view，具体触发条件要结合完整报错后半段及 base 的创建路径判断，参见 [PyTorch `handle_view_on_rebase`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/csrc/autograd/variable.cpp#L842-L930)。
 
 ```text
 Output of UnsqueezeBackward0 is a view and is being modified inplace.

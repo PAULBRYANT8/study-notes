@@ -2,7 +2,7 @@
 title: PyTorch 适配所需的 Python 进阶机制
 type: concept
 created: 2026-07-26
-updated: 2026-12-21
+updated: 2026-12-23
 tags:
   - python
   - pytorch
@@ -21,18 +21,18 @@ sources:
   - https://docs.python.org/3/library/contextlib.html
   - https://docs.python.org/3/extending/extending.html
   - https://docs.python.org/3/c-api/intro.html
-  - https://docs.pytorch.org/docs/stable/notes/extending.html
-  - https://docs.pytorch.org/docs/stable/torch.overrides.html
-  - https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html
   - https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html
   - https://docs.python.org/3/howto/descriptor.html
   - https://docs.python.org/3/library/functools.html#functools.wraps
   - https://docs.python.org/3/library/inspect.html
   - https://docs.python.org/3/c-api/arg.html
-  - https://docs.pytorch.org/docs/2.12/notes/autograd.html
-  - https://docs.pytorch.org/docs/2.12/notes/extending.html
-  - https://github.com/pytorch/pytorch/blob/85c173caaaaf3d8c5a54228f10cb9040dc5d8973/torch/nn/modules/module.py
-  - https://github.com/pytorch/pytorch/blob/85c173caaaaf3d8c5a54228f10cb9040dc5d8973/aten/src/ATen/native/native_functions.yaml
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/autograd.md
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/extending.md
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/nn/modules/module.py
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/overrides.py
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/utils/_python_dispatch.py
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/tools/autograd/gen_python_functions.py
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/native/native_functions.yaml
 ---
 
 **读 PyTorch 适配代码，先确定你要观察哪一层。** `model(x)` 经过模块的调用入口，`torch.add(x, x)` 是一次公开 API 调用，`aten.add.Tensor` 是一个算子重载。三者能出现在同一段前向里，但能回答的问题不同。
@@ -80,7 +80,9 @@ assert m(x).item() == 4.0
 - 想写一个只捕获首次调用的探针，直接看 [[#九、只记录第一次前向|九]]。
 
 > [!note] 复现范围
-> 示例以同步、单线程、eager 执行为主。使用 CPython 3.12.3 和 PyTorch `2.14.0a0+git85c173c` 的 CPU 构建验证。各 Python 代码块可单独运行，C 扩展示例需先编译。源码定位固定到 [PyTorch 85c173c](https://github.com/pytorch/pytorch/tree/85c173caaaaf3d8c5a54228f10cb9040dc5d8973)。涉及 NPU 的条目给出排查方法，设备执行情况仍需在目标环境实测。
+> 源码按 [PyTorch 1b239e6a4a8](https://github.com/pytorch/pytorch/tree/1b239e6a4a8)（`2.17.0a0`）核对。第八节在临时目录用该提交重新生成了 Python 绑定和 ATen CPU 注册代码，未编译运行这一版。更新源码后，旧的 `torch/version.py`、扩展和生成文件仍可能留在本地，先核对导入路径与 `torch.version.git_version`。
+>
+> 示例以单线程 eager 为主。原记录使用 CPython 3.12.3 和 PyTorch `2.14.0a0+git85c173c` 的 CPU 构建，本次用 CPython 3.11.15 和 PyTorch `2.12.0+cu130` 在 CPU 上复跑了全部 23 个 Python 代码块。各块可独立运行，C 扩展需先编译。涉及 NPU 的内容是排查方法，具体 `torch_npu` 版本和设备执行情况需在目标环境核实。
 
 ## 一、对象与调用
 
@@ -438,18 +440,18 @@ assert not m.training           # 模块仍处于 eval 模式
 | 操作 | 改变的状态 | 最容易漏掉的边界 |
 |---|---|---|
 | `m.eval()` | 递归设置模块的 `training=False` | 影响 Dropout、BatchNorm 等模块，持续到下一次切换 |
-| `torch.no_grad()` | 暂停当前线程的反向模式计算图记录 | 显式接受 `requires_grad` 的工厂函数有例外，前向模式 AD 另论 |
-| `torch.inference_mode()` | 进一步减少视图追踪和版本计数开销 | 新建的推理张量在后续需要记录梯度的计算中受限，也不会自动调用 `eval()` |
+| [`torch.no_grad()`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/autograd/grad_mode.py#L22-L49) | 暂停当前线程的反向模式计算图记录 | 显式接受 `requires_grad` 的工厂函数有例外，不禁用前向模式自动微分 |
+| `torch.inference_mode()` | 还会禁用前向模式自动微分，减少视图追踪和版本计数开销 | 新建的推理张量在后续需要记录梯度的计算中受限，也不会自动调用 `eval()` |
 | `torch.autocast(...)` | 为符合条件的算子选择计算精度 | 具体策略取决于设备和算子，不能假设所有输出都变成半精度 |
 | 设备或流上下文 | 改变当前设备或工作下发的流 | 离开上下文并不保证异步工作完成 |
 
-排查推理显存时，先看 `output.requires_grad` 与 `output.grad_fn`，再查日志列表、闭包和 hook 是否持有输出。即使关闭图记录，缓存张量本身仍会占用存储。参考 [Autograd 中的梯度模式与评估模式](https://docs.pytorch.org/docs/2.12/notes/autograd.html#locally-disabling-gradient-computation)、[`inference_mode`](https://docs.pytorch.org/docs/2.12/generated/torch.autograd.grad_mode.inference_mode.html)。
+排查推理显存时，先看 `output.requires_grad` 与 `output.grad_fn`，再查日志列表、闭包和 hook 是否持有输出。即使关闭图记录，缓存张量本身仍会占用存储。参考 [Autograd 中的梯度模式与评估模式](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/autograd.md#L232-L349)、[`inference_mode`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/autograd/grad_mode.py#L213-L246)。
 
 ## 四、模块边界的前向钩子
 
 ### 1. 一个模块的输入、计算与输出
 
-在开头的 `Double` 中，`m(x)` 通过 `nn.Module.__call__` 进入模块。在[本次核对的实现](https://github.com/pytorch/pytorch/blob/85c173caaaaf3d8c5a54228f10cb9040dc5d8973/torch/nn/modules/module.py#L1774-L1917)中，`__call__` 指向 `_wrapped_call_impl`。普通 eager 路径进入 `_call_impl`。没有相关钩子时存在直接调用前向方法的快速路径。若模块已经配置编译入口，路径会有差异。自定义模块通常只实现 `forward`。确需重写 `__call__` 时，应检查是否仍通过 `super().__call__(*args, **kwargs)` 保留框架的调用逻辑。
+在开头的 `Double` 中，`m(x)` 通过 `nn.Module.__call__` 进入模块。在[本次核对的实现](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/nn/modules/module.py#L1787-L1930)中，`__call__` 指向 `_wrapped_call_impl`。普通 eager 路径进入 `_call_impl`。没有相关钩子时存在直接调用前向方法的快速路径。若已调用 [`m.compile()`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/nn/modules/module.py#L3061-L3070)，包装层优先调用 `_compiled_call_impl`。自定义模块通常只实现 `forward`。确需重写 `__call__` 时，应检查是否仍通过 `super().__call__(*args, **kwargs)` 保留框架的调用逻辑。
 
 ```text
 m(x)
@@ -501,10 +503,10 @@ assert seen == [(4, (1,))]
 
 - **作用范围。** 直接调用父模块的 `forward` 绕过父模块这一层的包装。若方法内部仍写 `self.child(x)`，子模块的 hook 依然会执行。函数式 `torch.add` 自身没有 `nn.Module` 的前向钩子。
 - **先后顺序。** 同类的全局模块 hook 先于实例上的局部 hook。局部默认按注册顺序执行，`prepend=True` 可将当前 hook 提到局部队列前面。先前替换的参数或结果会传给后续 hook。
-- **异常路径。** `always_call=True` 可让前向后置 hook 在模块调用抛异常时也运行，此时输出可能是 `None`。这与最终是否移除注册是两件独立的事。
+- **异常路径。** 普通 eager 下，[异常处理分支](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/nn/modules/module.py#L1886-L1927)捕获 `Exception` 后，会尝试补调尚未执行且设置了 `always_call=True` 的前向后置 hook，输出此时可能是 `None`。`torch.compiler.is_compiling()` 为真时会绕过这段补调逻辑。移除注册仍需单独处理。
 - **保存输出。** `out.detach()` 与原张量共享存储，后续原地修改会反映到两者。需要独立快照时用 `out.detach().clone()`，需要主机副本可用 `out.detach().to("cpu", copy=True)`。两种方式都要限制样本数。
 
-接口约定见 [Module 的前向钩子](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Module.html#torch.nn.Module.register_forward_hook) 与 [`Tensor.detach`](https://docs.pytorch.org/docs/2.12/generated/torch.Tensor.detach.html)。
+接口约定见 [Module 的前向钩子](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/nn/modules/module.py#L1637-L1765) 与 [`Tensor.detach`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_tensor.py#L829-L845)。
 
 ## 五、从公开 API 到 ATen
 
@@ -563,7 +565,7 @@ assert y.item() == 4.0
 
 上面的 **mode** 在执行自身回调期间会临时退出当前层，所以 `func(*args, **kwargs)` 可以继续向下传递。以普通的同类 mode 为例，后进入的先处理。若每层都继续转发，才会轮到相应的类型覆写。
 
-**Tensor 子类**则仍存在于实参中。如果在 `__torch_function__` 内把原参数原封不动地交给同一入口，就可能再次选中当前子类。想沿用 Tensor 的默认语义时，可委托给父类。
+**Tensor 子类**则仍存在于实参中。如果在 `__torch_function__` 内把原参数原封不动地交给同一入口，就可能再次选中当前子类。想沿用 Tensor 的默认语义时，可委托给[父类实现](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_tensor.py#L1556-L1582)。它先检查参与类型，再临时禁用子类的 `__torch_function__` 覆写并调用原入口。
 
 ```python
 import torch
@@ -628,7 +630,7 @@ else:
 
 若要扩成通用包装器，还需逐项验证嵌套容器、标量与多输出、`out=`、原地更新及视图共享存储。`torch.add(a, b)` 能工作，也不能据此断言 `a + b` 能工作，后者首先涉及 Python 的数值运算协议。
 
-依据见 [PyTorch 扩展机制与分派顺序](https://docs.pytorch.org/docs/2.12/notes/extending.html)、[`torch.overrides`](https://docs.pytorch.org/docs/2.12/torch.overrides.html) 和 [本版 Mode 源码](https://github.com/pytorch/pytorch/blob/85c173caaaaf3d8c5a54228f10cb9040dc5d8973/torch/utils/_python_dispatch.py#L72-L177)。
+依据见 [多类型协商](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/extending.md#L1017-L1030)、[Python 分派点](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/extending.md#L1106-L1127)、[`TorchFunctionMode`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/overrides.py#L2162-L2207) 与 [`TorchDispatchMode`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/utils/_python_dispatch.py#L93-L214)。
 
 ## 六、反向传播时观察什么
 
@@ -660,14 +662,16 @@ assert accumulated == [3.0, 8.0]
 | 接口 | 回调收到什么 | 怎样解释 |
 |---|---|---|
 | `tensor.register_hook` | 本次传向该张量的梯度 | 可以返回新梯度。只观察时返回 `None`，不要原地改传入值 |
-| `register_post_accumulate_grad_hook` | 已更新 `.grad` 的叶张量本身 | 仅用于叶张量，读取 `param.grad` 得到当前累积结果 |
+| `register_post_accumulate_grad_hook` | 已更新 `.grad` 的叶张量本身 | 仅用于需要梯度的叶张量，读取 `param.grad` 得到当前累积结果 |
 | `module.register_full_backward_hook` | `module, grad_input, grad_output` | 用于观察模块边界的梯度元组，`grad_input` 仅对应位置输入，模块参数梯度另查 |
 
-完整模块反向 hook 通常在输入梯度计算时触发。若无输入需要梯度，则在输出梯度计算时触发。若输出也不需要梯度，就不会触发。`torch.autograd.grad` 返回所请求的梯度，默认不会像 `backward` 那样累积到叶子的 `.grad`，不要期待二者产生相同的累积事件。
+完整模块反向 hook 通常在位置输入的梯度计算时触发。若没有位置输入需要梯度，则在输出梯度计算时触发。若输出也不需要梯度，就不会触发。关键字实参不计入 `grad_input`。当前的 [`BackwardHook`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/utils/hooks.py#L154-L261) 只检查顶层位置参数和输出中的张量。模块应返回 Tensor 或 Tensor 元组。框架会为参与该 hook 的张量包装视图，原地修改它们可能直接报错。
+
+`torch.autograd.grad` 返回所请求的梯度，默认不会像 `backward` 那样累积到叶子的 `.grad`，不要期待二者产生相同的累积事件。
 
 把 `lambda g: torch.nan_to_num(g)` 放进 `register_hook` 会替换梯度，可能掩盖第一处异常。排查数值问题时，先缩小出现非有限值的层或训练步，再单独测试修复策略。示例使用 CPU 标量，设备训练的高频 hook 中应避免逐次 `.item()`。
 
-依据见 [反向 hook 执行时机](https://docs.pytorch.org/docs/2.12/notes/autograd.html#backward-hooks-execution)、[Tensor 梯度钩子](https://docs.pytorch.org/docs/2.12/generated/torch.Tensor.register_hook.html)、[模块反向钩子](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Module.html#torch.nn.Module.register_full_backward_hook)。
+依据见 [反向 hook 执行时机](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/autograd.md#L1002-L1081)、[Tensor 梯度钩子](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_tensor.py#L684-L790)、[模块反向钩子](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/nn/modules/module.py#L1473-L1506)。
 
 ### 2. saved_tensors_hooks 看的是反向要用的前向中间量
 
@@ -696,7 +700,7 @@ assert x.grad.item() == 6.0
 
 `pack` 发生在前向保存张量时，`unpack` 发生在反向或其他代码取回它时。示例在退出 `with` 后才调用 `backward`，取回时仍使用保存时配对的函数。一次保存可能对应多次取回，不能假设第一次读取后就可以销毁数据。
 
-真实卸载或压缩方案要保证恢复张量的值、形状、dtype 和设备符合原计算需求。不要原地更改 hook 输入，也不要让打包结果直接持有输入张量本身，避免引用环。示例中的 `clone` 只为演示独立副本，会额外分配内存。参考 [`saved_tensors_hooks`](https://docs.pytorch.org/docs/2.12/autograd.html#torch.autograd.graph.saved_tensors_hooks)。
+真实卸载或压缩方案要保证恢复张量的值、形状、dtype 和设备符合原计算需求。不要原地更改 hook 输入，也不要让打包结果直接持有输入张量本身，避免引用环。示例中的 `clone` 只为演示独立副本，会额外分配内存。参考 [`saved_tensors_hooks`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/autograd/graph.py#L297-L387)。
 
 ## 七、Python 怎样进入 C 和 C++
 
@@ -792,9 +796,9 @@ for value, expected in [("41", TypeError), (long_max, OverflowError),
 | `TORCH_LIBRARY` 的 `m.def` | 声明带命名空间的算子 schema | 输入、返回值、原地修改和别名约定 |
 | `TORCH_LIBRARY_IMPL` 的 `m.impl` | 为指定分派键注册实现 | 实际参数和上下文会选中哪个键，目标库是否已加载 |
 
-一个扩展可以同时使用两套接口。仅靠静态注册的共享库还可以用 `torch.ops.load_library(path)` 加载，再从 `torch.ops.<命名空间>.<算子>` 调用，不要求它能作为同名 Python 扩展导入。
+一个扩展可以同时使用两套接口。仅靠静态注册的共享库还可以用 [`torch.ops.load_library(path)`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_ops.py#L1709-L1736) 加载，再从 `torch.ops.<命名空间>.<算子>` 调用，不要求它能作为同名 Python 扩展导入。
 
-仅注册设备实现不能保证反向传播和图捕获都可用。按需求补充 Autograd、FakeTensor 等规则。`torch.library.opcheck` 验证注册契约与相关子系统的兼容性，梯度数学正确性还要用 `gradcheck` 或可靠参考实现验证。参见 [PyTorch 自定义 C++ 算子教程](https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html)。
+仅注册设备实现不能保证反向传播和图捕获都可用。按需求补充 Autograd、FakeTensor 等规则。[`torch.library.opcheck`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/library.py#L1838-L1929) 验证注册契约与相关子系统的兼容性，梯度数学正确性还要用 `gradcheck` 或可靠参考实现验证。参见 [PyTorch 自定义 C++ 算子教程](https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html)。
 
 ### 4. GIL、引用所有权和异常
 
@@ -852,20 +856,22 @@ if dump is not None:
             print(row)
 ```
 
-本次构建的 schema 如下。`*` 后的 `alpha` 只能按关键字传入。这个重载要求两个 Tensor，结果为 $x+\alpha y$。
+当前源码中，`aten::add.Tensor` 的 `self` 和 `other` 都声明为 Tensor，`*` 后的 `alpha` 只能按关键字传入，结果为 $x+\alpha y$。
 
 ```text
 aten::add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
 ```
 
+Python 层的 [`torch.add`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_torch_docs.py#L400-L424) 也接受数值型 `other`。[参数绑定规则](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/extending.md#L1133-L1172)允许 [包括 `add` 在内的少数算子](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/ScalarOps.cpp#L72-L107) 把 Python 数值转为带 `wrapped_number` 标记的零维张量。重载选择发生在按分派键选实现之前。直接调用 `torch.ops` 另有[数值转换逻辑](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/csrc/jit/python/pybind_utils.cpp#L86-L132)。在 2.12.0 的 CPU 路径上，用上例的 `x` 调用 `op(x, 3)` 得到 `tensor([5.])`。仅凭重载名无法反推原始 Python 实参的类型。
+
 | 查到的东西 | 本例的具体位置 | 能证明什么 |
 |---|---|---|
-| Python 绑定 | 本地生成文件 `torch/csrc/autograd/generated/python_torch_functionsEverything.cpp`，搜索 `THPVariable_add` | 本构建会解析重载，检查 `has_torch_function()`，常规双张量且无 `out` 的分支调用 `self.add(other, alpha)` |
-| ATen 声明 | [`native_functions.yaml` 中的 add.Tensor 和 add.out](https://github.com/pytorch/pytorch/blob/85c173caaaaf3d8c5a54228f10cb9040dc5d8973/aten/src/ATen/native/native_functions.yaml#L542-L583) | `add.Tensor` 使用 `structured_delegate: add.out`，稀疏等布局另有实现 |
-| CPU 注册 | 本次运行的 `CPU:` 行指向 `RegisterCPU_0.cpp:1295` | 该构建在 CPU 键注册了实现。路径是在构建时写入的，运行机器上可能已没有该文件 |
-| 内层计算 | [`ufunc/add.h` 中的标量与向量实现](https://github.com/pytorch/pytorch/blob/85c173caaaaf3d8c5a54228f10cb9040dc5d8973/aten/src/ATen/native/ufunc/add.h#L12-L25) | 可以核对加法和 `alpha` 的数学语义，无法仅凭源码判断某个输入走了哪条向量化分支 |
+| Python 绑定 | [绑定生成器](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/tools/autograd/gen_python_functions.py#L298-L310)、[调用目标选择](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torchgen/api/python.py#L1225-L1237) | 本次生成的 `python_torch_functions_2.cpp` 中，`THPVariable_add` 解析参数并检查 `_r.has_torch_function()`。常规双张量且无 `out` 的分支调用 `self.add(other, alpha)`，生成的 `Tensor::add` 再调用 `at::_ops::add_Tensor::call` |
+| ATen 声明 | [`native_functions.yaml` 中的 add.Tensor 和 add.out](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/native/native_functions.yaml#L540-L584) | `add.Tensor` 使用 `structured_delegate: add.out`，稀疏等布局另有实现 |
+| CPU 注册 | [结构化算子的注册生成器](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torchgen/dest/register_dispatch_key.py#L1072-L1079) | 本次只选 CPU 后端生成的 `RegisterCPU_0.cpp` 中，`TORCH_LIBRARY_IMPL(aten, CPU, m)` 将 `add.Tensor` 注册到 `wrapper_CPU_add_Tensor`。运行时用上面的探针检查实际加载的构建 |
+| 内层计算 | [`ufunc/add.h` 中的标量与向量实现](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/aten/src/ATen/native/ufunc/add.h#L12-L25) | 可以核对加法和 `alpha` 的数学语义，无法仅凭源码判断某个输入走了哪条向量化分支 |
 
-`structured_delegate` 描述结构化算子的代码生成复用关系。不能因此推断一次普通 `torch.add` 在运行时又从 Python 调用了一次 `torch.add(..., out=...)`。`_schema` 与 `_dispatch_dump_table` 属于内部诊断接口，生成文件名、分片和行号也可能随版本变化。
+`structured_delegate` 描述结构化算子的代码生成复用关系。不能因此推断一次普通 `torch.add` 在运行时又从 Python 调用了一次 `torch.add(..., out=...)`。[`_schema`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_ops.py#L911-L942) 与 [`_dispatch_dump_table`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/csrc/utils/python_dispatch.cpp#L2439-L2446) 属于内部诊断接口。后者返回计算后的分派表，可能包含默认实现和后备项。生成文件名、分片和行号会随版本及构建选项变化。
 
 **在 NPU 环境复查时**，先确认扩展已加载，记录实际输入的 `device`、`dtype`、布局和算子重载。若后端使用 `PrivateUse1`，检查该键和后备实现，再用目标设备的 profiler 验证实际执行、设备间拷贝或回退。CPU 表里有一行注册，不能证明另一个环境命中了相同实现。启用 `torch.compile` 后，分解和融合还会改变算子与设备内核的对应关系。参见 [[pytorch-internals-and-compiler]] 和 [[cpp-reading-for-pytorch-backends]]。
 
@@ -955,7 +961,7 @@ assert seen == [(2,), (2,)]    # 新的 step 有自己的第一次
 | 已看到 ATen 事件，设备时间却对不上 | 分开看主机下发和设备执行，固定流与测量区间 | Python 前后时间差可能主要是提交开销 |
 | 一开日志性能或报错行就变了 | 先只记名字、形状、dtype 和设备，去掉完整 Tensor 打印、`.cpu()` 和 `.item()` | 读回数值可能引入同步，较早的异步错误可能在这里暴露 |
 
-对于异步设备，优先用目标平台支持的事件或 profiler。若采用主机计时，明确同步边界及同步带来的扰动。比较时保持输入、预热、精度、流和编译状态一致。CUDA 的具体规则见 [异步执行说明](https://docs.pytorch.org/docs/2.12/notes/cuda.html#asynchronous-execution)。
+对于异步设备，优先用目标平台支持的事件或 profiler。若采用主机计时，明确同步边界及同步带来的扰动。比较时保持输入、预热、精度、流和编译状态一致。CUDA 的具体规则见 [异步执行说明](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/docs/source/notes/cuda.md#L344-L423)。
 
 ## 十一、两周学习安排
 

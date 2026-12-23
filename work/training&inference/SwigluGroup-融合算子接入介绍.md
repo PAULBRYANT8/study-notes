@@ -15,7 +15,7 @@ routed-score 乘法切换为 CANN `SwigluGroup`；A3 不配置该 converter，�
 
 ### 路由专家
 
-MoE 路由专家的 FFN 可以简化为：
+在通用 MoE dispatch 把 `routed_scores` 传给专家的路径上，FFN 可以简化为：
 
 ```text
 routed tokens
@@ -30,6 +30,8 @@ routed tokens
 融合前：GMM-1 -> clamp -> npu_swiglu -> score multiply -> GMM-2
 融合后：GMM-1 -> SwigluGroup                           -> GMM-2
 ```
+
+在提交 `5a6b658` 中，DeepSeek-V4 启用 `npu_moe_dispatch` 后也走这条路径，`_run_local_experts` 会把分数传给专家。未转换的模型 `MoE.forward` 则默认在专家输出后乘分数，再做 `scatter_add`。详见 [[swiglu-group-接入复盘#3.4 DeepSeek-V4 当前专用路径]]。
 
 ### 共享专家
 
@@ -70,7 +72,7 @@ get_model_converter_config("npu_swiglu_group"),
 
 | 平台与配置 | 路由专家激活 | 共享专家激活 | 行为 |
 | --- | --- | --- | --- |
-| A3/A2 + 前两个 converter | 原生 clamp + `npu_swiglu` + score multiply | 原生 `silu(gate) * up` | 正常使用 |
+| A3/A2 + 前两个 converter | 原生可选 clamp + `npu_swiglu` + 可选 score multiply | 可选 clamp 后计算 `silu(gate) * up` | 正常使用 |
 | A5 + 前两个 converter | 原生路径 | 原生路径 | 可用于兼容或对比 |
 | A5 + 三个 converter | `SwigluGroup` | `SwigluGroup` | 启用融合 |
 | 非 A5 + `npu_swiglu_group` | 不执行 | 不执行 | converter 阶段直接报错 |
@@ -106,9 +108,10 @@ FeedForward shared_experts
 两次 GMM 中间统一调用当前模块保存的 activation：
 
 ```python
-h = torch._grouped_mm(x, w13, offs=offsets)
+offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
+h = torch._grouped_mm(x.bfloat16(), w13.bfloat16().transpose(-2, -1), offs=offsets)
 h = activation_fn(h, swiglu_limit, routed_scores)
-out = torch._grouped_mm(h, w2, offs=offsets)
+out = torch._grouped_mm(h, w2.bfloat16().transpose(-2, -1), offs=offsets).type_as(x)
 ```
 
 默认 activation 仍是原生 `_expert_activation`。
@@ -143,10 +146,10 @@ torch.ops.cann_ops_nn.swiglu_group.default(
 
 | 参数 | 当前传值 |
 | --- | --- |
-| `x` | `[gate | up]`，进入算子前转为 contiguous |
-| `weight` | 路由专家传连续 FP32 `routed_scores`；共享专家传 `None` |
+| `x` | `[gate \| up]`，进入算子前转为 contiguous |
+| `weight` | 路由专家收到 `routed_scores` 时传连续 FP32 权重，否则传 `None`。共享专家传 `None` |
 | `group_index` | `None` |
-| `clamp_limit` | 模型的 `swiglu_limit`；无 clamp 时传 `-1.0` |
+| `clamp_limit` | 启用时传正数 `swiglu_limit`，关闭时传 `-1.0` |
 
 `group_index=None` 不表示丢失专家分组。token 在第一次 GMM 前已经完成路由、重排和
 offsets 计算，中间 activation 只需逐行处理已有 routed rows。
@@ -248,8 +251,7 @@ swiglu_group_backward
 当前 `swiglu_group_activation()` 不包含 `h.numel() == 0` 的 Python fallback，所有输入都
 直接传给公开算子。
 
-与原 `torch_npu.npu_swiglu` 路径一致，当前不支持空 Tensor。测试验证空输入校验由
-CANN 算子负责，而不是由 converter 自动切换到分解式实现。
+这版 converter 不保证空输入可用。`test_empty_activation_delegates_validation_to_cann_operator` 用模拟算子抛错，只验证异常会向上传递。某个专家收到 0 行与整个 rank 的输入为空是两种情况，后者能否运行取决于安装的 CANN 算子版本，需分别测试前向与反向。
 
 这意味着当前能力不包括：
 
@@ -265,9 +267,7 @@ CANN 算子负责，而不是由 converter 自动切换到分解式实现。
 
 动态 token 场景继续由原有 wrapper 标记 `h` 和可选 `routed_scores` 的第 0 维。
 
-selective activation checkpointing 仍只判断是否启用 `npu_gmm`。这是正确的，因为
-grouped MM 由 `npu_gmm` 引入，`npu_swiglu_group` 只改变中间 activation，并不代表另一套
-GMM 实现。
+在这个版本的 DeepSeek-V4 `parallelize.py` 中，额外保存 grouped MM 输出需要同时满足 `ac_config.mode == "selective"`、已启用 model compile、已启用 `npu_gmm`。`npu_swiglu_group` 只改变中间激活，不参与这项判断。
 
 ## 11. 代码范围
 
@@ -370,7 +370,7 @@ A3 不追加。
 
 ### 空 token 会自动回退吗？
 
-不会。当前实现不支持空 Tensor，也没有 Python fallback；空输入由公开算子校验并报错。
+不会。空输入直接传给公开算子，是否接受由所安装的算子版本决定。
 
 ## 14. 可以直接这样介绍
 
@@ -390,4 +390,5 @@ A3 不追加。
 - [CANN `SwigluGroupBackward` 文档](https://gitcode.com/cann/ops-nn/blob/master/torch_extension/cann_ops_nn/ops/activation/swiglu_group_backward/swiglu_group_backward.md)
 - [torchtitan-npu PR #468](https://gitcode.com/cann/torchtitan-npu/pull/468)
 - 仓内文档：`docs/feature_guides/npu_fused_ops.md`
-- 详细复盘：`E:\study_notes\work\swiglu-group-接入复盘.md`
+- [CANN SwigluGroup 参数和约束（固定提交）](https://gitcode.com/cann/ops-nn/blob/c38129ea1e58d3c1a035f83f14a8589f288e529e/activation/swiglu_group/README.md)
+- 详细复盘：[[swiglu-group-接入复盘]]

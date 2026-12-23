@@ -2,7 +2,7 @@
 title: pip requirements 文件格式
 type: concept
 created: 2026-08-13
-updated: 2026-11-06
+updated: 2026-12-23
 tags: [pip, python, requirements-file, 依赖管理, 包管理]
 sources:
   - https://pip.pypa.io/en/stable/reference/requirements-file-format/
@@ -69,7 +69,7 @@ demo-package @ https://packages.example.invalid/files/demo_package-1.0-py3-none-
 ```
 
 - `-r` / `--requirement`：把另一份 requirements 文件纳入输入。
-- `-c` / `--constraint`：引用 constraints 文件。本笔记只说明这一引用关系，不展开 constraints 的独立语义。
+- `-c` / `--constraint`：引入版本约束。假设约束文件只有 `urllib3<2`，且没有任何安装项依赖它，pip 不会仅凭这一行安装 urllib3。若依赖图需要 urllib3，候选版本就必须同时满足依赖要求和该约束。约束项必须有项目名，不能使用 editable 或 extras。见 [pip 的 constraints 说明](https://pip.pypa.io/en/stable/user_guide/#constraints-files)。
 
 相对路径需要特别检查可移植性。本笔记依据的官方摘录没有为所有路径类型统一声明解析基准，不应据此编造规则。
 
@@ -198,7 +198,7 @@ demo-package @ https://packages.example.invalid/files/demo_package-1.0-py3-none-
 requests
 ```
 
-相对地，非注释需求行末尾未转义的反斜杠会连接下一行：`requests>=2,` 后接反斜杠、下一行写 `<3  # suffix`，预处理后的需求是 `requests>=2,<3`。解析细节可能随版本变化；一般格式规则见 [[2026-08-12-pip-requirements-file-format]]。
+相对地，非注释需求行末尾未转义的反斜杠会连接下一行：`requests>=2,` 后接反斜杠、下一行写 `<3  # suffix`，预处理后的需求是 `requests>=2,<3`。解析细节可能随版本变化；一般格式规则见 [[raw/2026-08-12-pip-requirements-file-format]]。
 
 **editable VCS 引号**：对本笔记中 `-e "project @ git+https://github.com/example/project.git"` 这一 requirements 文件行，pip 26.2.1 的解析器识别出项目名 `project` 并标记为 editable；去掉整段 direct URL 的引号后，同一版本报无效 editable requirement。这里仅验证了解析与 requirement 对象创建，没有克隆仓库或验证实际安装。版本和调用入口不同，结果应另行测试。
 

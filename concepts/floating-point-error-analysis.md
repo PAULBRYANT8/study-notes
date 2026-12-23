@@ -2,7 +2,7 @@
 title: 训练适配所需的浮点误差分析常识
 type: concept
 created: 2026-07-26
-updated: 2026-08-04
+updated: 2026-12-22
 tags: [数值分析, 浮点数, 舍入误差, 相对误差, 绝对误差, 精度对比]
 sources:
   - https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html
@@ -58,7 +58,7 @@ Goldberg 论文的 Relative Error and Ulps 小节见 [Rounding Error](https://do
 
 ## 二、一个常用舍入误差模型
 
-对处于 normal 范围、没有 overflow/underflow 且采用合理舍入的基本运算，可用：
+对精确结果在正规数范围内、无溢出或下溢、按最近值正确舍入的基本运算，可用下式估算误差。
 
 $$
 \operatorname{fl}(x\circ y)
@@ -71,13 +71,13 @@ $$
 
 - $\circ$ 是加、减、乘、除等运算。
 - `fl` 表示结果舍入到目标浮点格式。
-- $u$ 是 unit roundoff，量级与机器精度相关。
+- $u$ 是 unit roundoff。二进制格式在上述舍入方式下有 $u=\mathrm{eps}/2$，例如 FP32 的 $u=2^{-24}$。
 
 这是分析模型，不是所有场景的无条件保证：
 
 - 精确结果接近 0 时，相对形式可能失效。
 - subnormal、flush-to-zero 会改变模型。
-- overflow 直接产生 `inf`，不能用小 $\delta$ 解释。
+- 溢出可能产生无穷或饱和到最大有限值，取决于舍入模式和算子，不能用小 $\delta$ 解释。
 - 超越函数、低精度近似和 fast math 有各自误差。
 - 复合算子可能使用 FMA 或更高精度中间量。
 
@@ -173,7 +173,7 @@ $$
 \gamma_n=\frac{nu}{1-nu}
 $$
 
-前提是 $nu<1$，并依赖具体运算结构。
+前提是 $nu<1$。以顺序累加 $n$ 个浮点数为例，在上述模型下，绝对误差上界为 $\gamma_{n-1}\sum_i |x_i|$。若要估计相对误差，还需除以非零的 $|\sum_i x_i|$。正负项强烈相消时，这一步会把界放大很多。
 
 若误差符号近似随机，实际增长有时更接近 $\sqrt{n}u$ 的统计量级；但训练中的误差可能相关、被非线性放大，不能默认随机抵消。
 
@@ -217,11 +217,13 @@ x - y = 0.000001
 
 ### 4. 小数加到大数可能完全消失
 
-若大数附近的 ULP 大于小增量：
+按最近值舍入时，设 $x$ 是有限可表示数，沿增量方向到下一个有限可表示数的距离为 $d$。若 $|\Delta|<d/2$，则
 
 $$
 \operatorname{fl}(x+\Delta)=x
 $$
+
+恰好一半时要看中点舍入规则。比如 FP32 在 1 向上的间距是 $2^{-23}$，加上 $0.75\times 2^{-23}$ 会进到下一个数，虽然增量还不到一个完整间距。跨过 2 的整数次幂时，向上和向下的间距还可能不同。
 
 这对低精度参数更新很重要：bf16 权重为 1.0 时，远小于其局部间距的 update 可能无法改变存储值。保留 fp32 master 参数能让小更新累积，而不是每步都在 bf16 落盘时消失。
 
@@ -231,7 +233,7 @@ $$
 
 ### 1. 条件数：问题本身对输入扰动多敏感
 
-若输入相对扰动很小，输出相对变化很大，则问题 ill-conditioned。对标量函数的局部相对条件数可写成：
+若输入相对扰动很小，输出相对变化很大，则问题 ill-conditioned。对可微的标量函数，当 $x\ne0$ 且 $f(x)\ne0$ 时，局部相对条件数可写成
 
 $$
 \kappa(x)
@@ -374,25 +376,32 @@ PyTorch 的 `torch.testing.assert_close` 采用逐元素 close 判定，并能�
 
 ### 6. 对 tensor 不应只报一个 max relative error
 
-建议同时计算：
+下面的实数张量示例把任何 NaN 或 Inf 都视为失败，先查形状再计算，避免广播掩盖错误。只对双方都有限的元素统计绝对误差和相对误差。
 
 ```python
-diff = (actual - reference).abs()
-scale = reference.abs()
-combined_limit = atol + rtol * scale
-mismatch = diff > combined_limit
+import torch
+
+if actual.shape != reference.shape or actual.numel() == 0:
+    raise ValueError("需要两个同形状的非空张量")
+a = actual.detach().to(device="cpu", dtype=torch.float64)
+r = reference.detach().to(device="cpu", dtype=torch.float64)
+finite = torch.isfinite(a) & torch.isfinite(r)
+diff = (a[finite] - r[finite]).abs()
+scale = r[finite].abs()
+mismatch = diff > atol + rtol * scale
+nonfinite = (~finite).sum().item()
+relative = diff[scale > 0] / scale[scale > 0]
 
 report = {
-    "max_abs": diff.max(),
-    "mean_abs": diff.mean(),
-    "max_rel_nonzero": (
-        diff / scale.clamp_min(rel_floor)
-    ).max(),
-    "mismatch_fraction": mismatch.float().mean(),
+    "nonfinite_pairs": nonfinite,
+    "max_abs": diff.max().item() if diff.numel() else None,
+    "mean_abs": diff.mean().item() if diff.numel() else None,
+    "max_rel_nonzero": relative.max().item() if relative.numel() else None,
+    "mismatch_fraction": (nonfinite + mismatch.sum().item()) / a.numel(),
 }
 ```
 
-`rel_floor` 只用于统计稳定，不应偷偷替代测试定义。报告还应包含 NaN/Inf 数量、最差元素的 reference/actual/索引。
+这里假定 `atol`、`rtol` 为非负有限数，适合离线核对小规模张量。直接写 `diff > limit` 会漏掉与 NaN 的比较，因此要单独计入非有限位置。若参考值为零，该位置仍参与绝对容差判断。
 
 ---
 
@@ -436,7 +445,7 @@ subnormal 提供逐渐下溢，但有效精度降低。硬件 FTZ/DAZ 模式可�
 
 ### 2. pairwise/tree summation
 
-顺序累加长序列时，小数不断加到越来越大的 partial sum。pairwise summation 让相近规模的部分和先合并，通常把误差增长从线性量级改善到对数深度量级。
+平衡的树形求和让每个输入至多经过 $\lceil\log_2 n\rceil$ 次加法，顺序求和的最长路径则为 $n-1$。这能改善最坏误差界，但不保证每组数据的实际误差都更小。
 
 并行 reduction 的树形结构因此既是性能设计，也是数值路径的一部分。
 
@@ -456,7 +465,7 @@ def kahan_sum(values):
     return total
 ```
 
-补偿变量保留普通加法丢失的低位。它增加运算和数据依赖，未必适合所有设备 kernel，但能作为高精度参考或理解工具。
+补偿变量尝试追回加法丢失的低位。它增加运算和数据依赖，仍可能漏掉强消去下的小项。例如上述函数对 `[1e16, 1.0, -1e16]` 返回 0.0，而 `math.fsum` 返回 1.0。
 
 Python 的 [`math.fsum`](https://docs.python.org/3/library/math.html#math.fsum) 提供精确跟踪多个中间部分和的浮点求和实现，可用于小规模 CPU 参考。
 
@@ -466,7 +475,7 @@ Python 的 [`math.fsum`](https://docs.python.org/3/library/math.html#math.fsum) 
 |---|---|
 | `log(1 + x)`，`x` 很小 | `log1p(x)` |
 | `exp(x) - 1`，`x` 很小 | `expm1(x)` |
-| `log(sum(exp(x)))` | 减去 `max(x)` |
+| `log(sum(exp(x)))` | 令 $m=\max_i x_i$，对有限输入计算 $m+\log\sum_i \exp(x_i-m)$ |
 | `E[x²] - E[x]²` | Welford / centered two-pass |
 | sigmoid 直接 `exp(-x)` 全范围计算 | 按符号分支或用稳定库函数 |
 | softmax 后再 log | 直接 log-softmax |
@@ -485,7 +494,7 @@ Python 的 [`math.fsum`](https://docs.python.org/3/library/math.html#math.fsum) 
 fp32 → bf16 → fp32 → bf16
 ```
 
-每次降精度都会舍入。第二次转回 fp32 只是补 0/扩展表示，不能找回已丢位。检查图中冗余 cast 和格式转换既有性能价值，也有精度价值。
+首次降精度可能丢失低位，转回 fp32 无法恢复。若中间没有其他运算，普通有限 bf16 值可由 fp32 精确表示，再转回 bf16 通常不会继续丢位。若两次降精度之间执行了计算，新产生的低位才可能再次被舍去。
 
 ---
 
@@ -507,13 +516,13 @@ $$
 \operatorname{fl}(a\times b+c)
 $$
 
-FMA 中乘加只在最终舍入一次，通常更准确，但与分开乘加的 bit pattern 不同。编译器、硬件和 fused kernel 是否使用 FMA，会导致跨平台差异。
+FMA 中乘加只在最终舍入一次，通常更准确，但与分开乘加的 bit pattern 可能不同。编译器、硬件和 fused kernel 是否使用 FMA，会导致跨平台差异。
 
 ### 2. 图融合
 
 融合可：
 
-- 避免中间结果落盘和低精度 round-trip。
+- 避免中间结果写回设备内存以及低精度往返转换。
 - 在寄存器或更高精度中保留中间量。
 - 改变运算顺序。
 - 使用近似数学函数。

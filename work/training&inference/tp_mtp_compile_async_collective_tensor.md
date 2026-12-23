@@ -14,7 +14,17 @@ shape: torch.Size([1, 2048, 4096])
 
 这个问题不是 OOM、HCCL 超时或 loss compile 本身导致的。直接触发点是 `torch.compile` 对模型子模块做 AOTAutograd 编译后，backward runtime tangent 的实际类型和 trace-time 预测类型不一致：AOTAutograd 预期收到 `AsyncCollectiveTensor`，实际收到的是普通 `torch.Tensor`。
 
-本次采用的代码层修复是新增 `torchtitan_npu/patches/torch/functional_collectives.py`，给 `torch.Tensor` 和 `AsyncCollectiveTensor` 补齐 `__coerce_same_metadata_as_tangent__` 方向的兼容逻辑，并在 `torchtitan_npu/__init__.py` 的 `_apply_patches()` 中加载该 patch。
+**最终合入方案（2026-05-27）**　`v0.2.2-dev` 的 [提交 `63a32e1`](https://gitcode.com/cann/torchtitan-npu/commit/63a32e10be515917447bd734f6d17b2adedfa6e9) 在模型 MTP 分支取得偏移 token 的 embedding 后，仅对 `AsyncCollectiveTensor` 调用 `wait()`，再把结果传入 MTP 层。本文前半记录 5 月 22 日的全局类型兼容 patch，后半记录 5 月 25 日的 `AwaitRowwiseParallel` 对照试验，二者都不是该提交实际修改的位置。
+
+### 对照本地 PyTorch 2.17.0a0（2026-12-23）
+
+在提交 `1b239e6a4a8` 中，AOTAutograd 会针对**输入路径**处理 `AsyncCollectiveTensor`（ACT）。定位同类报错时，先确认 ACT 出现的位置和实际运行版本。
+
+1. **跟踪前**，[`process_inputs`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_functorch/_aot_autograd/frontend_utils.py#L48-L83) 在创建 FakeTensor 前处理 ACT。[`_resolve_input_async_collectives`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_functorch/_aot_autograd/frontend_utils.py#L182-L224) 会沿可跟踪包装子类的属性递归查找，记录顶层参数序号和属性路径，对 ACT 调用 `trigger_wait()`。这也覆盖了藏在 DTensor 本地张量里的 ACT。
+2. **编译后的前向运行时**，[生成的包装代码](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_functorch/_aot_autograd/subclass_codegen.py#L508-L541) 按已记录的路径在进入编译函数前检查输入。[等待函数](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_functorch/_aot_autograd/subclass_codegen.py#L69-L77) 只在该位置实际仍是 ACT 时才等待，普通张量直接通过。
+3. **反向运行时**，[`process_runtime_tangent`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/_functorch/_aot_autograd/runtime_wrappers.py#L3948-L3997) 仍会比较类型与 metadata，并尝试调用运行时对象的转换方法。[`AsyncCollectiveTensor` 的方法](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/_functional_collectives.py#L1498-L1520) 能在预期普通 Tensor 时等待并解包。反方向不能据此成立。
+
+上游改动提前处理了 ACT 输入泄漏到跟踪元数据的情形。对照 [嵌套 ACT 回归用例](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/test/distributed/tensor/test_dtensor_compile.py#L431-L496)，复测时要区分编译区域的输入、区域内部新发起的通信和输出。未用这版源码重跑原 NPU 作业，不能据此判定旧容器已修复或直接移除 MTP 局部等待。
 
 ## 触发条件
 
@@ -39,11 +49,7 @@ shape: torch.Size([1, 2048, 4096])
 /data/z00944403/torchtitan-npu/3x16_v022_deepseek_v4_tp/v022_deepseek_v4_43layers_tp_20260522163103.log
 ```
 
-对照实验中，仅从 `compile.components` 中删除 `"model"`，保留 loss compile，训练能够跑完 10 step。这说明：
-
-- loss compile 不是直接根因；
-- MTP 本身不是直接根因；
-- 关键触发组合是 model compile 与 TP/functional collective/activation checkpoint 的交界。
+对照实验中，仅从 `compile.components` 中删除 `"model"`，保留 loss compile，训练能够跑完 10 step。这个对照支持 model compile 参与了触发过程。它没有单独改变 TP、MTP 或 activation checkpoint，不能据此判断三者各自是否必要。
 
 ## 错误现象解读
 
@@ -61,7 +67,7 @@ Expected type: AsyncCollectiveTensor
 Runtime type: torch.Tensor
 ```
 
-这表示 AOTAutograd 在提前 trace backward graph 时，认为某个 backward tangent 应当保持 `AsyncCollectiveTensor` 这个 tensor subclass；但真正执行 backward 时，autograd 传入的是普通 `torch.Tensor`。AOTAutograd 在 `process_runtime_tangent()` 中会比较 expected type/meta 和 runtime type/meta；如果不一致，就尝试调用 tensor 上的 `__coerce_same_metadata_as_tangent__` 做兼容转换。当前 PyTorch 构建里：
+这表示 AOTAutograd 在提前 trace backward graph 时，认为某个 backward tangent 应当保持 `AsyncCollectiveTensor` 这个 tensor subclass；但真正执行 backward 时，autograd 传入的是普通 `torch.Tensor`。AOTAutograd 在 `process_runtime_tangent()` 中会比较 expected type/meta 和 runtime type/meta；如果不一致，就尝试调用 tensor 上的 `__coerce_same_metadata_as_tangent__` 做兼容转换。当时训练容器的 PyTorch 构建里：
 
 - `AsyncCollectiveTensor` 已经有 `__coerce_same_metadata_as_tangent__`，可以处理 `AsyncCollectiveTensor -> torch.Tensor` 的方向；
 - `torch.Tensor` 没有该方法，无法处理 `torch.Tensor -> AsyncCollectiveTensor` 的方向；
@@ -81,7 +87,7 @@ torch.Size([1, 2048, 4096])
 
 这也进一步说明问题不像是 vocab logits 或 cross entropy loss 的输出，而更像是模型中间层 TP 边界处的激活/梯度。
 
-## 相关代码路径
+## 初步排查的代码路径
 
 DeepSeek-V4 的 model compile 开关在 `torchtitan_npu/models/deepseek_v4/infra/parallelize.py`：
 
@@ -136,7 +142,7 @@ TP parallelize plan 中 `attention.post_attention.wo_b` 是 RowwiseParallel，�
 
 这意味着 `wo_b` 的输出会保留 DTensor/functional collective 语义，而不是立即转成普通本地 Tensor。后续 `hc_post` 的 parallelize plan 又会消费 `Shard(1)` 输入，并把它转为本地输入参与计算。
 
-在 eager 或未编译 model 时，这个边界由普通 autograd 路径处理；开启 model compile 后，AOTAutograd 会提前 trace backward，并记录 forward 输出/tangent 的 tensor subclass 信息。一旦运行时某个 tangent 被 materialize 成 plain Tensor，就会触发 expected/runtime 类型不一致。
+这里的 `wo_b → hc_post` 是按 shape 和 placement 推测的候选位置。多个 TP 边界都有相同的局部形状，仅凭 shape 无法定位到这一层。后续 `MTP=0/1` 的日志把排查范围缩小到偏移 embedding 进入 `enorm` 的位置，见下文。
 
 ## 为什么删除 `model` compile 可以跑通
 
@@ -261,7 +267,7 @@ Runtime type: torch.Tensor
 不同点：
 
 - #173123 聚焦 DTensor 多输出 unused gradient 被 plain zero Tensor 替换；
-- 本问题聚焦 functional collective 的 `AsyncCollectiveTensor` wrapper 在 backward tangent 方向与 plain Tensor 的等价性没有被当前 PyTorch 构建识别。
+- 本问题聚焦 functional collective 的 `AsyncCollectiveTensor` wrapper 在 backward tangent 方向与 plain Tensor 的等价性没有被当时的 PyTorch 构建识别。
 
 因此 #173123 可以作为同类问题的直接参考：它证明了 `torch.compile` 下 distributed tensor subclass 的 unused/converted tangent 可能变成 plain Tensor，并且这类情况需要由 tensor subclass 或 AOTAutograd coercion 逻辑处理。
 
@@ -280,7 +286,7 @@ Runtime type: torch.Tensor
 
 第 3 类风险较高，因为 `parallelize.py` 中已有注释说明某些 `use_local_output=False` 是为了让中间结果保持 DTensor，使 autograd 正确处理梯度。直接改 TP layout 可能影响分布式语义和数值正确性。
 
-第 4 类最贴近根因：`AsyncCollectiveTensor` 只是 functional collective 的异步等待包装，本身没有额外 metadata。当 backward runtime tangent 已经是 plain Tensor 时，这个 plain Tensor 是合法梯度，不需要强制重新包装为 `AsyncCollectiveTensor`。因此允许 `torch.Tensor -> AsyncCollectiveTensor expected tangent` 通过，是更小且更准确的兼容修复。
+当时选择第 4 类方案直接处理类型不匹配。这里的 metadata 为 `None` 特指 `__tensor_flatten__()` 返回的附加元数据，包装对象自身仍有待等待的 `elem` 和 `completed` 状态。允许已就绪的普通梯度通过检查，并不能解决前向异步结果进入编译区之前的等待问题。
 
 ## 本次代码修改
 
@@ -334,7 +340,7 @@ from .patches.torch import (  # noqa: F401
 
 1. `torch.Tensor` 方向只在 `expected_type is AsyncCollectiveTensor` 时生效。
 
-   这意味着如果 expected type 是 DTensor 或其它 tensor subclass，仍然返回 `None`，保留 PyTorch 原有失败路径，不会吞掉其它真实错误。
+   对这个 hook 而言，预期为 DTensor 或其他类型时会返回 `None`。要注意，示例没有检查 `type(self) is torch.Tensor`，没有覆写该方法的子类也可能继承它，因此不能说影响仅限普通 Tensor。
 
 2. `torch.Tensor` 方向还要求 `expected_metadata is None`。
 
@@ -431,8 +437,9 @@ python3 -m compileall torchtitan_npu/patches/torch/functional_collectives.py tor
 
 ## 参考链接
 
-- PyTorch issue #172556: https://github.com/pytorch/pytorch/issues/172556
-- PyTorch issue #173123: https://github.com/pytorch/pytorch/issues/173123
+- [PyTorch issue #172556](https://github.com/pytorch/pytorch/issues/172556) 和 [#173123](https://github.com/pytorch/pytorch/issues/173123) 讨论 DTensor 多输出场景。
+- PyTorch v2.10.0 的 [ACT 实现](https://github.com/pytorch/pytorch/blob/v2.10.0/torch/distributed/_functional_collectives.py#L528-L629) 和 [AOTAutograd 的 `process_runtime_tangent`](https://github.com/pytorch/pytorch/blob/v2.10.0/torch/_functorch/_aot_autograd/runtime_wrappers.py#L1840-L1907) 可用于对照方法签名与执行顺序，训练容器仍以实际构建为准。
+- 本地 `1b239e6a4a8` 的历史包含 [处理 ACT 输入的提交 `9f124b1f6e7`](https://github.com/pytorch/pytorch/commit/9f124b1f6e7) 和 [处理嵌套输入的提交 `e3696a5915c`](https://github.com/pytorch/pytorch/commit/e3696a5915c)。运行环境需另核对 `torch.__file__` 及 `torch.version.git_version`。
 
 # MTP + TP + Compile 场景下的 wait() 修复方案
 
@@ -540,7 +547,7 @@ expected=AsyncCollectiveTensor, runtime=torch.Tensor
 
 这个方案不等报错发生后再做 coercion，而是在 MTP 分支进入 compiled `enorm` 前，让 `tok_embeddings` 的 Rowwise 输出稳定成普通 `torch.Tensor`。
 
-本次修改位置在 `torchtitan_npu/models/deepseek_v4/infra/parallelize.py`。
+5 月 25 日的对照试验修改了 `torchtitan_npu/models/deepseek_v4/infra/parallelize.py`，实际合入点见文末。
 
 新增 helper：
 
@@ -618,7 +625,7 @@ and "model" in compile.components
 and num_mtp_modules > 0
 ```
 
-MTP=0、不开 compile、只 compile loss 的场景不受影响。
+这一试验版在 MTP=0、不开 compile、只 compile loss 时沿用原计划。启用时，`tok_embeddings` 是主干与 MTP 共用的模块，修改其 Rowwise 输出处理也会影响主干调用。
 
 ## 为什么使用 wait() 而不是 .elem
 
@@ -637,14 +644,16 @@ AsyncCollectiveTensor.elem
 3. `.elem` 是 PyTorch 内部实现细节，不是稳定 API。
 4. 日志中可以看到 ACT 外层 `requires_grad=True`，但 `elem` 显示 `requires_grad=False`，直接取 `.elem` 更容易引入 autograd 语义风险。
 
-`wait()` 是该 wrapper 设计出来的 materialize 方式：
+在 [PyTorch `1b239e6a4a8`](https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/_functional_collectives.py#L1509-L1520) 中，`wait()` 仍直接调用 `wait_tensor(self.elem)`，建立消费结果需要的等待依赖。另一个方法 `trigger_wait()` 会额外检查并更新包装对象的 `completed` 标记。
 
 ```python
 def wait(self) -> torch.Tensor:
     return wait_tensor(self.elem)
 ```
 
-因此更安全的语义是：
+等待通常用于建立设备执行顺序，不一定阻塞 CPU。`wait()` 并不额外重建外层包装的梯度历史，若 `elem.requires_grad` 与包装不同，还要对照检查这条 MTP 分支回传给 embedding 权重的梯度。只看总 `grad_norm` 无法排除某一路梯度缺失。
+
+两者的区别在于：
 
 ```text
 AsyncCollectiveTensor
@@ -712,16 +721,24 @@ step 10 指标接近：
 step 1 elapsed_time_per_step: 450.259s
 ```
 
-这更像首次 compile/CANN 编译缓存差异，不应直接归因于 `wait()`。
+(推测) 首次编译或缓存状态可能影响首步耗时。日志中没有足够的分项计时，不能将差异直接归因于 `wait()`。
 
-## 最终建议
+## 最终合入的局部 wait
 
-当前更推荐保留 `wait()` 方案作为 DeepSeek-V4 MTP + TP + model compile 的局部修复：
+[!251 的实际 diff](https://gitcode.com/cann/torchtitan-npu/commit/63a32e10be515917447bd734f6d17b2adedfa6e9) 只改了 `torchtitan_npu/models/deepseek_v4/model/model.py`。提交说明沿用了试验版的 Rowwise 方案，合入代码在 MTP 循环内处理偏移 embedding，核心逻辑如下。
 
-1. 修改范围收窄在 `tok_embeddings` 的 Rowwise 输出。
-2. 只在 MTP + model compile 场景生效。
-3. 不改变 MTP 计算公式、不改变 loss 逻辑、不改变下游 DTensor layout。
-4. 从 debug 日志看，能把 `layers.43.enorm` 入口从 ACT 稳定为普通 Tensor。
-5. 从短跑日志看，loss/grad_norm 对齐，稳定 step 性能没有明显退化。
+```python
+def _wait_async_collective_tensor(value):
+    if isinstance(value, ft_c.AsyncCollectiveTensor):
+        return value.wait()
+    return value
 
-如果后续需要追求最大通信 overlap，可以继续评估 `_functional_collectives.py` patch 方案；如果追求更少 monkey patch 和更明确的局部行为，`wait()` 方案更容易维护。
+# DeepSeekV4Model.forward 的 MTP 分支
+input_offset = self.tok_embeddings(token_offset)
+input_offset = _wait_async_collective_tensor(input_offset)
+# 随后把 input_offset 传给 MTP 层
+```
+
+这里没有显式判断 `compile.enable`。只要进入 MTP 分支并拿到 ACT 就会等待，普通 Tensor 原样返回。主干调用不经过这个 helper，也无需给所有 Tensor 安装全局 hook。
+
+上面的两份 10 step 日志是试验版对照，不能直接作为合入代码的性能或梯度证明。回归时应固定输入与权重，分别检查 MTP 输入类型、仅由 MTP loss 回传的 embedding 梯度，以及多次稳态迭代的耗时。

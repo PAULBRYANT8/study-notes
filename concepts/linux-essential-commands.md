@@ -2,7 +2,7 @@
 title: Linux 常用命令与工作入门
 type: concept
 created: 2026-11-04
-updated: 2026-11-04
+updated: 2026-12-23
 tags: [linux, bash, shell, 命令行, 入门]
 sources:
   - https://www.gnu.org/software/bash/manual/bash.html
@@ -87,6 +87,8 @@ cat project/notes.txt             # 输出短文件全部内容
 less project/notes.txt            # 分页浏览；/关键词 搜索，n 下一个，q 退出
 head -n 20 project/notes.txt      # 前 20 行
 tail -n 20 project/notes.txt      # 最后 20 行
+mkdir -p project/logs             # 上一步若已删除空目录，先重新创建
+touch project/logs/train.log      # 准备日志文件，再从另一个终端追加内容
 tail -f project/logs/train.log    # 持续跟踪追加的日志；Ctrl+C 结束
 ```
 
@@ -141,7 +143,7 @@ chmod 644 project/notes.txt  # 所有者可读写，组和其他用户可读
 ```bash
 ps -u "$USER" -f       # 查看当前用户的进程
 ps -ef                 # 查看系统进程
-pgrep -af 'train.py'   # 按完整命令行搜索，并显示匹配结果
+pgrep -af 'train[.]py'   # 按完整命令行搜索，并显示匹配结果
 top                    # 实时查看进程；按 q 退出
 ```
 
@@ -196,7 +198,8 @@ scp -P 2222 local.txt <用户名>@<服务器>:~/ # scp 的端口选项是大写 
 ```bash
 tar -czf project.tar.gz project  # 创建 gzip 压缩包
 tar -tzf project.tar.gz          # 先列出压缩包内容
-tar -xzf project.tar.gz          # 解压到当前目录
+mkdir unpacked                   # 使用新建的空目录，若已存在则换名
+tar -xzf project.tar.gz -C unpacked  # 解压到指定目录
 ```
 
 解压前先检查文件列表、来源和目标目录，避免覆盖已有文件。`tar` 的选项和支持的压缩格式取决于实现。
@@ -253,13 +256,14 @@ rm -i demo-renamed.txt
 常见问题优先查看本机 `man <命令>`；手册缺失时可查 [GNU Coreutils](https://www.gnu.org/software/coreutils/manual/)、[Bash 手册](https://www.gnu.org/software/bash/manual/bash.html)、[GNU Findutils](https://www.gnu.org/software/findutils/manual/html_mono/find.html) 和 [OpenSSH 手册](https://man.openbsd.org/ssh)。
 
 
-# 12. 补充
+## 12. 按磁盘占用给目录排序
 
-## （1）查看文件大小
 ```bash
-du -sh */    #查看当前目录下各个文件夹的大小
-du -sh */ | sort -h    #按照文件夹从小到大排序
-du -h --max-depth=1 . | sort -g    #查看当前目录下所有目录的大小
-du -sh .    #查看当前目录总大小
-du -sh */ | sort -rh    #按照文件夹从大到小排序
+du -sh -- */                       # 各个一级子目录，Bash 默认不匹配隐藏目录
+du -sh -- */ | sort -h             # 从小到大
+du -sh -- */ | sort -rh            # 从大到小
+du -h --max-depth=1 . | sort -h    # 包含隐藏子目录和当前目录总计
+du -sh .                           # 只看当前目录总计
 ```
+
+`du` 默认统计已分配的磁盘空间。`du -h` 的输出带 K、M、G 等后缀，要配合 GNU `sort -h`。例如 `60K`、`500M`、`4.0G` 按容量应依次增大，用 `sort -g` 只比较开头的数字，会把 `4.0G` 排在最前。

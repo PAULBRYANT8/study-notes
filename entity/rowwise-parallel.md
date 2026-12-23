@@ -2,14 +2,23 @@
 title: RowwiseParallel
 type: entity
 created: 2026-07-26
-updated: 2026-11-06
+updated: 2026-12-23
 tags: [pytorch, tensor-parallel, linear, embedding]
-sources: ["[[2026-07-26-pytorch-tp-source]]"]
+sources:
+  - "[[2026-12-23-pytorch-distributed-source]]"
+  - "[[2026-07-26-pytorch-tp-source]]"
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/parallel/style.py#L220-L329
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/_ops/_matrix_ops.py#L175-L226
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/_ops/_matrix_ops.py#L294-L301
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/placement_types.py#L1827-L1846
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/placement_types.py#L1887-L1902
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/_ops/_embedding_ops.py#L45-L53
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/placement_types.py#L1993-L2052
 ---
 
-`RowwiseParallel` 把权重按**输入维度**（行）切开，输入要求按最后一维分片，输出是 `Partial`，归约后才是正确结果。
+`RowwiseParallel` 对 Linear 按输入特征切权重和激活，对 Embedding 按词表切权重并要求完整索引。两者的局部结果都需要归约才能得到完整输出。
 
-位置：`torch/distributed/tensor/parallel/style.py:186-336`。
+实现见 PyTorch `2.17.0a0`（`1b239e6a4a8`）的 `torch/distributed/tensor/parallel/style.py:187-337`。
 
 ## 切法
 
@@ -19,9 +28,13 @@ sources: ["[[2026-07-26-pytorch-tp-source]]"]
 | `nn.Linear` | bias | **`Replicate()`** |
 | `nn.Embedding` | weight | `Shard(0)` |
 
-同样是存储视角与数学视角的错位：`weight` 存储形状 `(out, in)`，切 dim 1 就是切 `in`，数学上 `weight^T` 变成 `Shard(0)`，即按行切。
+同样是存储视角与数学视角的错位：`weight` 存储形状 `(out, in)`，切 dim 1 就是切 `in`，转置后的 $W^{\mathsf T}$ 变成 `Shard(0)`，即按行切。
 
-**bias 的复制与计算顺序需要区分。** 摘录中的 Rowwise Linear 将 bias 标为 `Replicate()`。数学上 `y = sum_i (x_i @ W_i^T) + b`，最终 bias 必须只贡献一次；如果各 rank 先加完整 bias 再对部分结果求和，就会错误地得到 `N * b`。如何实现正确的 bias 语义，仍需核对对应版本 DTensor 算子规则，不能仅由 placement 推断具体顺序。
+**bias 的复制与计算顺序需要区分。** Rowwise Linear 将 bias 注册为 `Replicate()`。数学上 $Y=\sum_i X_i W_i^{\mathsf T}+b$，最终 bias 必须只贡献一次；如果各 rank 先加完整 bias 再对部分结果求和，就会错误地得到 $p b$。在 `addmm` 采用收缩维分片策略时，`_matrix_ops.py` 为偏置和输出选用 `Partial("sum")`。`Partial._partition_value` 将浮点或复数的复制偏置除以并行度 $p$，于是每个局部结果只加 $b/p$，求和后得到一份 $b$。
+
+对整数或布尔张量，通用的 `Partial("sum")` 分配逻辑让组内坐标 0 保留原值，其他位置取零。
+
+例如两卡均分 `Linear(8, 4)`，每卡持有 `[4,4]` 的权重和 `[B,S,4]` 的输入分片。两份局部结果形状均为 `[B,S,4]`，需逐元素相加才得到完整的 4 个输出通道。沿最后一维拼接会得到错误的 8 个通道。
 
 ## 布局
 
@@ -30,41 +43,29 @@ sources: ["[[2026-07-26-pytorch-tp-source]]"]
 | `input_layouts` | `Shard(-1)` | 声明进来的张量已按最后一维切好 |
 | `desired_input_layouts` | Linear → `Shard(-1)`；Embedding → `Replicate()` | 在 `_apply` 里按模块类型动态设置 |
 | `output_layouts` | `Replicate()` | 触发 all_reduce |
-| `use_local_output` | `True` | |
+| `use_local_output` | `True` | 在目标布局上调用 `to_local()` |
 
 `desired_input_layouts` 是唯一一个随模块类型变化的——这是它和 [[colwise-parallel]] 结构上最大的不同。Embedding 需要完整的索引张量（每个 rank 都要拿全部索引去查自己那段词表），Linear 需要分片的激活。
 
 ## 输出归约由 output_layouts 决定
 
-```python
-# Rowwise sharding produces partial output, depending on output layouts:
-# 1. to replicate -> allreduce
-# 2. to shard -> reduce_scatter
-```
-
-这是**调 TP 通信量最重要的一个旋钮**：
+以 TP 组内多卡、算子输出为待求和的局部结果为例，输出钩子按目标布局调用 `redistribute`。
 
 - `output_layouts=Replicate()`（默认）→ `all_reduce`，结果在各 rank 复制
 - `output_layouts=Shard(1)` → `reduce_scatter`，结果按指定维度分片
 
-后者可配合 [[sequence-parallel]]：若下一层沿序列维切分，可考虑直接 reduce-scatter 到对应布局。具体通信量和耗时取决于实现、拓扑与统计口径。
+后者可配合 [[sequence-parallel]]：若下一层沿序列维切分，可考虑直接 reduce-scatter 到对应布局。例如把 `[B,S,D]` 沿序列维均匀切给 $p$ 个 rank，本地输出变成 `[B,S/p,D]`。本地元素数为完整输出的 $1/p$，不能据此推出通信字节数也是 all-reduce 的 $1/p$。实际代价取决于算法、拓扑和数据类型。
 
 ## Embedding 的特殊性
 
-rowwise 切 embedding 是按**词表维**切：每个 rank 只有一段词表。查表时不属于本地分片的索引必须被 mask 掉，输出置零，再 allreduce 拼回来。这个逻辑封装在 `_MaskPartial` 里（见 [[dtensor-placement]]），不是普通的 `Partial`。
+rowwise 切 embedding 是按**词表维**切：每个 rank 只有一段词表。查表时不属于本地分片的索引必须被 mask 掉，输出置零，再按目标布局做 all-reduce 或 reduce-scatter。模块输入钩子要求复制索引，随后 `embedding_strategy` 为索引和输出分配同一个 `_MaskPartial` 实例，使查表和归约共享掩码，见 [[dtensor-placement]]。
 
 ## 约束
 
 - 只支持 `nn.Linear` 和 `nn.Embedding`
-- `_apply` 会**写实例属性** `self.desired_input_layouts`——同一个 style 实例复用到不同类型的模块上会互相干扰。plan 里每个条目建议新建实例
+- `_apply` 用 `functools.partial` 绑定当前的目标布局元组，后续重新赋值不会改写旧钩子。若普通 Tensor 形式的 Embedding 索引已完整复制，应显式指定 `input_layouts=Replicate()`，避免默认按分片解释并再次收集。
 
 ## 相关
 
 - 配对使用：[[colwise-parallel]]，对比见 [[colwise-vs-rowwise-parallel]]
 - 上层机制：[[tp-module-sharding]]
-
-## 参数分片与通信量的边界
-
-源码摘录 `style.py:250-279` 对 Linear 的权重标记 `Shard(1)`，bias 标记 `Replicate()`；`style.py:292-300` 根据目标布局触发重分布。数学上需要保证偏置对最终结果只贡献一次，但摘录没有展开 DTensor 内部的加法规则，不能仅凭参数 placement 推断具体是在归约前后由哪一步实现。
-
-`Partial → Replicate` 与 `Partial → Shard` 的目标输出布局不同。输出分片变为原来的 $1/W$，不等于跨设备传输字节数必为 all-reduce 的 $1/W$；后者依赖通信算法、拓扑、数据类型和统计口径，应在目标环境测量。

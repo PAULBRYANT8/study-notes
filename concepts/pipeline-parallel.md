@@ -2,10 +2,10 @@
 title: Pipeline Parallel (PP)
 type: concept
 created: 2026-08-15
-updated: 2026-12-01
+updated: 2026-12-23
 tags: [pytorch, 分布式, pipeline-parallel, 并行训练, 大模型]
 sources:
-  - https://docs.pytorch.org/docs/stable/distributed.pipelining.html
+  - https://docs.pytorch.org/docs/2.10/distributed.pipelining.html
   - https://arxiv.org/abs/2104.04473
   - "[[tensor-parallel]]"
   - "[[context-parallel]]"
@@ -14,13 +14,13 @@ sources:
 
 **Pipeline Parallel（流水线并行，PP）沿模型深度切分网络层：每个 stage 只保存连续的一段 Transformer layers，micro-batch 像流水一样依次经过这些 stage。**
 
-PP 解决的主要问题是“单卡放不下完整模型”或“模型参数跨设备传输的带宽比单卡计算更可控”。它切的是**执行深度和参数所属的层**，不是 TP 的权重维度，也不是 CP 的序列维度。PP 通常与 TP、CP、DP、EP 组合成 3D/4D 并行，而不是替代它们。
+PP 让每个阶段只承担部分层的参数、优化器状态和计算，代价是阶段间的激活与梯度通信，以及填充和排空时的等待。它切的是**执行深度和参数所属的层**，不是 TP 的权重维度，也不是 CP 的序列维度。PP 通常与 TP、CP、DP、EP 组合成 3D/4D 并行，而不是替代它们。
 
 ---
 
 ## 一、先用一张图建立直觉
 
-假设有 4 个 pipeline stage、4 个 micro-batch：
+假设有 4 个 stage，下图沿第 0 个 micro-batch 追踪通信。其他 micro-batch 可以在不同 stage 并发执行，这里省略它们的消息。
 
 ```mermaid
 sequenceDiagram
@@ -29,28 +29,13 @@ sequenceDiagram
     participant S2 as Stage 2
     participant S3 as Stage 3
 
-    Note over S0,S3: 前向填充（每个 F 代表一个 micro-batch）
-    S0->>S1: F0: activation
-    S0->>S1: F1: activation
-    S1->>S2: F0: activation
-    S0->>S1: F2: activation
-    S1->>S2: F1: activation
-    S2->>S3: F0: activation
-    S0->>S1: F3: activation
-    S1->>S2: F2: activation
-    S2->>S3: F1: activation
-    S3-->>S2: loss / output F0
-
-    Note over S0,S3: 稳态阶段：前向和反向交错（1F1B）
-    S3-->>S2: B0: grad activation
-    S2-->>S1: B0: grad activation
-    S1-->>S0: B0: grad activation
-    S2->>S3: F2: activation
-    S3-->>S2: B1: grad activation
-    S1->>S2: F3: activation
-    S2-->>S1: B1: grad activation
-
-    Note over S0,S3: 排空：剩余 micro-batch 完成反向
+    S0->>S1: F0 传激活 a0
+    S1->>S2: F0 传激活 a1
+    S2->>S3: F0 传激活 a2
+    Note over S3: 本地计算 loss 并开始反向
+    S3-->>S2: B0 传 a2 的梯度
+    S2-->>S1: B0 传 a1 的梯度
+    S1-->>S0: B0 传 a0 的梯度
 ```
 
 图中每一条 stage 间的箭头都是点对点通信，传递的是 activation 或其梯度。一个 stage 内部仍可以执行完整的 TP/CP/EP 集合通信。
@@ -113,17 +98,17 @@ DeepSeek-V4 的早期 hash routing 用真实 `input_ids` 映射专家编号。�
 完整 batch = micro_batch_0 + micro_batch_1 + ... + micro_batch_(m-1)
 ```
 
-stage 0 可以计算 `micro_batch_1`，同时 stage 1 计算 `micro_batch_0`，stage 2 计算更早的 micro-batch。代价是：每个 micro-batch 的激活需要被保存到对应反向发生时。
+填充到第三个前向时隙时，stage 0、1、2 可以同时计算 `micro_batch_2`、`micro_batch_1`、`micro_batch_0`。代价是：每个 micro-batch 的激活需要被保存到对应反向发生时。
 
-理想化的流水线 bubble 比例常写成：
+在均衡、忽略通信开销的同步非交错流水线中，设 $p$ 为物理阶段数，$m$ 为每个流水线副本每次更新的微批数。以各阶段处理一个微批的前向与反向总时间为单位，理想有效计算耗时为 $m$，填充与排空的额外耗时合计为 $p-1$。以总时间为分母，空闲占比为
 
-```text
-bubble_ratio ≈ (p - 1) / (m + p - 1)
-```
+$$
+f_{\mathrm{idle}}=\frac{p-1}{m+p-1}
+$$
 
-它只用于建立直觉，不是实际吞吐保证。stage 不均衡、P2P 延迟、集合通信、重计算、数据加载和调度实现都会使实际 bubble 更大。
+例如 $p=m=4$ 时，空闲时间占总时间的 $3/7$。若以有效计算时间为分母，额外开销比则为 $3/4$。比较不同资料时要先看分母。
 
-**直接结论：**`m` 越大，bubble 越小，但 activation 保存、调度开销和梯度语义越复杂；`p` 越大，流水线越容易空转。
+固定 $p$ 增大 $m$ 能降低理想空闲占比。若总 batch 不变，每个微批也会变小，算子效率和通信开销可能抵消这部分收益。峰值激活取决于调度方式及同时等待反向的微批数。
 
 ### 2. GPipe：fill-drain
 
@@ -142,9 +127,11 @@ F0 F1 F2 F3 ... Fm-1 | B0 B1 B2 B3 ... Bm-1
 1F1B 进入稳态后，每个 stage 交替处理一个 forward 和一个 backward：
 
 ```text
-warmup:  F0 F1 F2 ...
-steady:  F? B? F? B? F? B?
-drain:   B? B? B?
+4 个 stage、4 个微批，各行只列本阶段执行顺序，列不表示同一时刻
+stage 0: F0 F1 F2 F3 B0 B1 B2 B3
+stage 1: F0 F1 F2 B0 F3 B1 B2 B3
+stage 2: F0 F1 B0 F2 B1 F3 B2 B3
+stage 3: F0 B0 F1 B1 F2 B2 F3 B3
 ```
 
 它降低了同时保存的 activation 数量，通常是训练 PP 的默认思路。要重点理解：不同 stage 在同一时刻可能处理不同 micro-batch，反向必须匹配对应的 activation 和梯度。
@@ -160,14 +147,14 @@ rank 2: virtual stage 2, virtual stage 6
 rank 3: virtual stage 3, virtual stage 7
 ```
 
-更多 virtual stage 可以缩短单次 pipeline 的深度、降低 bubble，但会增加：
+同一模型拆成更多 virtual stage，会增加逻辑阶段数，缩短每个阶段的计算时间。交错调度可以减少空闲时间，但也会增加以下成本。
 
 - stage 间切换和 P2P 数量；
 - 参数/激活的调度复杂度；
 - checkpoint、FQN、状态字典和 debug 的复杂度；
 - 对 micro-batch 数量整除关系的约束（具体实现可能支持 flex 规则）。
 
-PyTorch 的 `torch.distributed.pipelining` 当前提供 GPipe、1F1B、Interleaved 1F1B、Looped BFS 和 Zero Bubble 等 schedule；官方文档同时标注该 API 仍处于 alpha 阶段，使用前应固定 PyTorch 版本并验证实际行为。
+PyTorch 2.10 的 `torch.distributed.pipelining` 提供 GPipe、1F1B、Interleaved 1F1B、Looped BFS 和 Zero Bubble 等 schedule；官方文档同时标注该 API 仍处于 alpha 阶段，使用前应固定 PyTorch 版本并验证实际行为。
 
 ---
 
@@ -175,7 +162,7 @@ PyTorch 的 `torch.distributed.pipelining` 当前提供 GPipe、1F1B、Interleav
 
 ```mermaid
 flowchart LR
-    X[global batch] --> SPLIT[split into micro-batches]
+    X[一个 DP 副本的 batch] --> SPLIT[split into micro-batches]
     SPLIT --> S0[Stage 0\nembedding + early layers]
     S0 -->|activation + sidecars| S1[Stage 1\nmiddle layers]
     S1 -->|activation + sidecars| S2[Stage 2\nmiddle layers]
@@ -185,7 +172,11 @@ flowchart LR
     SN -->|P2P backward grad| S2
     S2 -->|P2P backward grad| S1
     S1 -->|P2P backward grad| S0
-    S0 --> OPT[optimizer step after schedule drains]
+    S0 --> SYNC[各 stage 完成全部微批反向与必要的梯度同步]
+    S1 --> SYNC
+    S2 --> SYNC
+    SN --> SYNC
+    SYNC --> OPT[各 stage 更新本地参数]
 
     subgraph LocalParallelism[每个 stage 内部]
       TP[TP: split weights\nallreduce / allgather]
@@ -237,17 +228,17 @@ global rank
 
 ### 1. TP + PP
 
-最常见的组合。每个 PP stage 放一段 layers，每层内部再按 TP 切权重。stage 边界传完整的逻辑 activation，stage 内部先完成 TP 所需集合通信。
+最常见的组合。每个 PP stage 放一段 layers，每层内部再按 TP 切权重。若两端约定相同的分片布局，TP rank 可以分别发送本地激活分片。只有布局不兼容时才需额外转换，不能默认每个边界都先聚合完整激活。
 
 关键成本是：TP 通信发生在每个 layer，PP 通信发生在 stage 边界；两者需要尽量使用不同的通信域和拓扑。
 
 ### 2. CP + PP
 
-CP 在每个 stage 内沿 sequence 切 activation/KV，attention 时跨 CP group 交换 KV；PP 只传 stage 边界的局部 hidden state及 sidecar。需要确认 position ids、attention mask、compressor cache 和 CP boundary state 是否跨 micro-batch 正确保存。
+CP 在每个 stage 内沿序列维切分激活，采用 KV 轮转的 attention 会在 CP 组内交换 KV。相邻 stage 的分片布局一致时，PP 前向可传递局部 hidden state 和必要的附加数据，反向传回相应的激活梯度。需要确认 position ids、attention mask、compressor cache 和 CP boundary state 是否按 micro-batch 正确保存和使用。
 
 ### 3. EP + PP
 
-MoE layer 的路由 all-to-all 通常发生在同一 PP stage 的 EP group 内。不要把“专家分布在多卡”误认为“PP 自动负责专家通信”：PP 只传 stage 边界 activation，EP 才负责 token 到专家的交换。
+MoE 层的路由 all-to-all 通常发生在同一 PP stage 的 EP 组内。EP 负责把 token 发给对应专家并收回结果，PP 负责在相邻 stage 间传递前向激活、必要的附加数据和反向梯度。
 
 ---
 
@@ -276,7 +267,7 @@ flowchart TD
 
 ## 七、DeepSeek-V4 使用 PP 时的特殊边界
 
-当前仓库的 DeepSeek-V4 PP 复盘已经记录了两个必须纳入设计的边界：
+当前仓库的 DeepSeek-V4 PP 复盘已经记录了三个需要检查的边界：
 
 ### 1. `hc_head` 是输出语义边界
 
@@ -371,9 +362,9 @@ stage 1:
 
 - [[pipefill|PipeFill]] 用其他作业填补空闲时隙，[[wlb-llm|WLB-LLM]] 通过重排变长文档减少微批次耗时差异，[[flextrain|FlexTrain]] 则研究弹性调整流水线深度时的数值一致性。
 - [[megascale]] 的图 4 展示交错 1F1B 中如何拆开发送和接收，使上一微批次的发送与本阶段下一次计算重叠。
-- [PyTorch Pipeline Parallelism](https://docs.pytorch.org/docs/stable/distributed.pipelining.html)
+- [PyTorch Pipeline Parallelism](https://docs.pytorch.org/docs/2.10/distributed.pipelining.html)
 - [GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism](https://arxiv.org/abs/1811.06965)
-- [PipeDream-2BW / Interleaved 1F1B](https://arxiv.org/abs/2104.04473)
+- [Megatron-LM 的 Interleaved 1F1B](https://arxiv.org/abs/2104.04473) 与 [PipeDream-2BW 的双缓冲权重策略](https://arxiv.org/abs/2006.09503)
 - [[tensor-parallel]]
 - [[context-parallel]]
 - [[DeepSeekV4 PP 通用修复方案]]

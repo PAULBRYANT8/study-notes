@@ -2,14 +2,22 @@
 title: _PerDocumentHeadTailLoadBalancer
 type: entity
 created: 2026-07-25
-updated: 2026-11-06
+updated: 2026-12-23
 tags: [pytorch, context-parallel, 负载均衡, 文档掩码]
-sources: ["[[2026-07-25-pytorch-cp-source]]"]
+sources:
+  - "[[2026-12-23-pytorch-distributed-source]]"
+  - "[[2026-07-25-pytorch-cp-source]]"
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py#L176-L297
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L451-L480
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L1259-L1328
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/test/distributed/tensor/test_attention.py#L662-L692
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/test/distributed/tensor/test_attention.py#L800-L837
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/test/distributed/tensor/test_attention.py#L1252-L1314
 ---
 
 `_PerDocumentHeadTailLoadBalancer` 把 [[head-tail-load-balancer]] 的头尾配对**在每篇文档内部**各做一遍，用于多文档打包（document packing）场景。
 
-位置：`_load_balancer.py:176-297`。
+对应 [[2026-12-23-pytorch-distributed-source]]，PyTorch `2.17.0a0` 的实现位于 `_load_balancer.py:176-297`。
 
 ## 适用场景
 
@@ -24,7 +32,7 @@ sources: ["[[2026-07-25-pytorch-cp-source]]"]
 ...
 ```
 
-全局的头尾配对在这里失效：序列整体的"头"和"尾"分属不同文档，配起来的两块计算量不再互补。
+全局头尾配对可能跨越文档。文档长度不同时，两块的计算量不再保证互补。
 
 ## 算法
 
@@ -36,29 +44,25 @@ indices_tensor = torch.cat(per_doc_rank_chunks, dim=1).reshape(-1)
 
 **沿 dim=1 拼接**是关键：这样所有文档的 rank r 那一行拼在一起，flatten 后是 rank-major 布局，连续切分时 rank r 恰好拿到**每篇文档的头尾片段**。
 
-构造函数接收 `seq_length_per_doc: list[list[int]]`，外层是 batch，内层是该样本的各文档长度。返回 `(B, seq_len)` 或 `(1, seq_len)`。
+构造函数接收 `seq_length_per_doc: list[list[int]]`，外层是样本，内层列出该样本中每篇文档的长度。例如令 `lengths = [4, 8]`，传入 `seq_length_per_doc=[lengths]` 即可让整个 batch 共用这两篇文档的长度。`_generate_indices()` 将各行索引堆叠为 `(B, seq_len)`，因此不同样本的总长度必须相同。只传一行时可供整个 batch 共用。
 
-## rank-major 是修出来的
-
-commit `53db8cca157`（[CP] Balance per-document head-tail load balancer with rank-major layout，#189902）修的就是这里。原先按 document-major 排布，切割线会落在文档中间，文档长度不齐时依然失衡。源码里现在留了解释性注释：
-
-> A document-major layout would instead let the cut fall mid-document, imbalancing work for mixed-length docs.
-
-这是 [[cp-sequence-sharding]] 里那条 sharding contract 的直接体现——切分逻辑写死为连续等分，均衡器必须自己保证连续块是均衡的。
+历史提交 `53db8cca157`（#189902）修正了按文档依次展开的布局。[[cp-sequence-sharding]] 在重排后连续切分，若索引先按文档分组，分片边界可能落在某篇文档中间。
 
 ## 约束
 
 - **每篇文档**的长度都要能被 `2 * world_size` 整除，不只是总长度。短文档在这里很容易踩线
-- 同样只对因果掩码有意义
+- 按可见 QK 对数精确均衡的推导针对文档内标准因果、文档间互不可见的掩码
 - 多头场景要求各 head 掩码一致
 
 ## 混合长度示例与掩码边界
 
 **推导**：两个 rank 打包长度分别为 4 和 8 的文档，全局位置分别为 `[0,1,2,3]` 和 `[4,5,6,7,8,9,10,11]`。每篇文档独立头尾配对后，rank-major 排列为 `[0,3,4,5,10,11, 1,2,6,7,8,9]`。连续切成两份后，每个 rank 从两篇文档分别取得 2、4 个位置；按各文档内的标准因果关系计算，每个 rank 的可见 QK 对数均为 $5+18=23$。
 
-若把同样的逐文档结果按 document-major 排为 `[0,3,1,2,4,5,10,11,6,7,8,9]`，再每 6 个位置切一份，两个 rank 的可见对数分别为 13 和 33。该排列是解释 sharding contract 的示意，不声称复现了历史 bug 的全部代码。依据见 [[2026-07-25-pytorch-cp-source]] 中 per-document rank-major 注释。
+若把同样的逐文档结果按 document-major 排为 `[0,3,1,2,4,5,10,11,6,7,8,9]`，再每 6 个位置切一份，两个 rank 的可见对数分别为 13 和 33。这是索引层的示意。源码的 `test_mixed_length_documents_are_balanced` 另用长度 4 和 12 的两篇文档，断言两个 rank 各有 44 对。
 
-**语义边界**：重排只决定哪些位置归哪个 rank，不会自行创建文档隔离掩码。如何在所选 attention 后端传递并执行 document-causal mask，需核对该版本完整实现与测试；原始摘录未展示此路径。
+**重排只决定位置归属。** FlexAttention 还需提供包含文档边界的掩码，`_create_cp_block_mask` 将 Q 和 KV 映射回原位置后调用原 `mask_mod`。该版本的 SDPA 环形分支按整个本地分片的前后两半处理，仅设 `is_causal=True` 无法隔离多篇文档。
+
+`test_context_parallel_shard_per_document_balance` 检查切分后的可见对数。当前 `test_cp_flex_attention_document_mask` 比较输出和梯度时覆盖无均衡、全局 HeadTail 和 PTRR，未列入此逐文档策略。上面的短序列示例用于核对排列，实际 FlexAttention 还要满足 Q 块整除条件。
 
 ## 相关
 

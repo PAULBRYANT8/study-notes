@@ -2,7 +2,7 @@
 title: NPU 训练适配所需的 Linux 与调试基础
 type: concept
 created: 2026-07-26
-updated: 2026-07-26
+updated: 2026-12-23
 tags: [linux, 调试, gdb, pdb, perf, strace, core-dump, npu]
 sources:
   - https://sourceware.org/gdb/current/onlinedocs/gdb/
@@ -73,7 +73,7 @@ cat /proc/sys/kernel/core_pattern
 
 训练任务还要保存：
 
-- 完整启动命令、环境变量和配置文件。
+- 与复现有关的启动参数、环境变量和配置。记录前遮去令牌、口令和私有数据，进程命令行与日志也要检查。
 - 所有 rank 的 stdout/stderr，而不是只保存 rank 0。
 - 软件包、驱动、固件和后端版本。
 - rank、主机、设备的映射。
@@ -102,11 +102,14 @@ cat /proc/sys/kernel/core_pattern
 cat /proc/self/coredump_filter
 ```
 
-当前 shell 临时解除 core 大小限制：
+先检查当前 shell 的硬上限。若上限是 `unlimited`，可以仅调整软限制。
 
 ```bash
-ulimit -c unlimited
+ulimit -Hc
+ulimit -Sc unlimited
 ```
+
+硬上限有限时，普通用户只能将软限制提高到该值。若 `core_pattern` 以管道符开头，Linux 将转储交给用户态程序处理，此时还需检查收集服务的保留与大小策略。
 
 然后从同一个 shell 启动训练。`ulimit` 是 shell 及其子进程的属性，在另一个终端执行不会改变已经运行的训练进程。
 
@@ -266,7 +269,7 @@ except Exception:
     pdb.post_mortem()
 ```
 
-Python 3.14 起还有远程 attach 能力，但生产环境是否允许取决于版本和安全策略；基础用法以 [`pdb` 官方文档](https://docs.python.org/3/library/pdb.html)为准。
+从 Python 3.14 起可用 `python -m pdb -p <PID>` 附加到本机运行中的 Python 进程。它需要相应权限，若目标阻塞在系统调用中，可能要等到下一条 Python 字节码执行时才会停下。基础用法以 [`pdb` 官方文档](https://docs.python.org/3/library/pdb.html)为准。
 
 ### 2. 必会命令
 
@@ -288,7 +291,9 @@ Python 3.14 起还有远程 attach 能力，但生产环境是否允许取决于
 
 ### 3. 训练代码中优先检查什么
 
-```python
+以下命令在 PDB 提示符下输入。
+
+```text
 p tensor.shape
 p tensor.dtype
 p tensor.device

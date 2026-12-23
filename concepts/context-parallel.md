@@ -2,36 +2,43 @@
 title: Context Parallel (CP)
 type: concept
 created: 2026-07-25
-updated: 2026-12-01
+updated: 2026-12-23
 tags: [pytorch, 分布式, 长序列, attention]
-sources: ["[[2026-07-25-pytorch-cp-source]]"]
+sources:
+  - "[[2026-12-23-pytorch-distributed-source]]"
+  - "[[2026-07-25-pytorch-cp-source]]"
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/__init__.py
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/__init__.py
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L401-L406
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L1166-L1237
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L1336-L1434
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L1442-L1632
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/torch/distributed/tensor/experimental/_context_parallel/_load_balancer.py#L475-L483
+  - https://github.com/pytorch/pytorch/blob/1b239e6a4a8/test/distributed/tensor/test_attention.py#L153-L189
 ---
 
-Context Parallel（上下文并行，CP）是**沿序列维度**切分张量的并行方式：每个 rank 只持有序列的一段，attention 通过 rank 间交换 KV 来补全全局依赖。
+Context Parallel（上下文并行，CP）是**沿序列维度**切分张量的并行方式：每个 rank 持有一部分序列位置，attention 通过 rank 间交换 KV 来补全全局依赖。
 
 它解决的是长序列训练时激活值显存爆炸的问题。和其他并行方式的切分轴不同：DP 切 batch、[[tensor-parallel]] 切权重、PP 切层，CP 切的是 sequence。逐项对照见 [[tp-vs-cp-sharding]]。
 
 ## 为什么 attention 特殊
 
-除 attention 外的算子（LayerNorm、MLP、逐点激活）在序列维上是独立的，切开各算各的即可。只有 attention 需要 Q 的每个位置看到全部 KV，所以 CP 的全部复杂度都集中在 attention：要么把 KV 轮转一圈（[[ring-attention]]），要么直接 allgather 全量 KV（flex 路径）。
+常见 Transformer 中，按隐藏维归一化的 LayerNorm、逐 token MLP 和逐点激活可在本地计算。attention 的每个 Q 则需要访问掩码允许的 KV，其中可能包含远端分片。SDPA 路径按环形顺序逐块计算，可先 all-gather 也可逐轮转发。flex 路径直接收集全量 KV，见 [[ring-attention]]。
 
-## PyTorch 中的三层结构
+## PyTorch 的两种入口
 
-1. **切分**：把输入 buffer 沿 seq 维重排 + 切片 → [[cp-sequence-sharding]]
-2. **负载均衡**：决定重排顺序，让因果掩码下各 rank 计算量相当 → [[cp-load-balancers]]
-3. **注意力计算**：ring attention 轮转 KV 并增量合并 softmax → [[ring-attention]]
+本文按 [[2026-12-23-pytorch-distributed-source]] 中的 PyTorch `2.17.0a0`（`1b239e6a4a8`）说明。`torch.distributed.tensor.experimental` 顶层公开导出的 CP 入口是 `context_parallel`，文档将它标为 prototype。其余接口从私有子包 `experimental._context_parallel` 导入。
 
-## API 现状（2.14.0a0）
+| | 上下文管理器 `context_parallel` | 模块包装 `_ContextParallel` |
+|---|---|---|
+| 切分 | 原地切分 `buffers`，用 `buffer_seq_dims` 指定维度 | `_context_parallel_shard(mesh, buffers, seq_dims, load_balancer=None)` 返回分片 |
+| 均衡 | 开关开启且总长可被 `2 * world_size` 整除时选择 HeadTail | 需显式传均衡器，否则关闭均衡 |
+| 注意力 | 临时替换 `F.scaled_dot_product_attention` 并启用 CP 分派 | `parallelize_module` 注册 SDPA 或 FlexAttention 钩子 |
+| 还原 | 退出时恢复原始输入，跳过 `no_restore_buffers` 指定的项 | 如需完整输出，用 `context_parallel_unshard` 聚合和逆排张量 |
 
-**唯一公开的**是 `torch.distributed.tensor.experimental.context_parallel`——一个 context manager，猴子补丁掉 SDPA，切分传入的 buffers，退出时还原。文档里明确标了 prototype。
+上下文管理器适合模型输入等普通张量，不能传 `nn.Parameter`。进入上下文前缓存的 SDPA 函数引用可能绕过替换。退出时恢复的是预先保存的输入副本，计算产生的分片输出仍需单独处理。
 
-其余全部是 `_` 前缀的私有 API，但新代码实际都在用它们：
-
-- `_context_parallel_shard(mesh, buffers, seq_dims, load_balancer)` — 新版切分入口
-- `_ContextParallel(seq_dim, attention_type)` — `ParallelStyle` 子类，走 module wrapper 模式而非猴子补丁
-- `context_parallel_unshard(mesh, buffers, seq_dims, load_balancer)` — 还原
-
-两套入口对应两种 dispatch 模式（`_DispatchMode.MONKEY_PATCH` vs `MODULE_WRAPPER`），由全局变量 `_dispatch_mode` 切换。旧版 `context_parallel` 强制前者，`_context_parallel_shard` 强制后者。
+模块路径中，`_context_parallel_shard` 会设置 `MODULE_WRAPPER` 模式，但只负责切数据。源码测试在 SDPA 前另调 `_enable_context_parallel_dispatcher()`，完成前向和所需反向后再调 `_disable_context_parallel_dispatcher()`。FlexAttention 的前置钩子直接收集 K、V，调用模型时还要传入匹配的局部 `BlockMask`。具体位置见 [[how-does-pytorch-cp-shard-sequences]]。
 
 ## 全局配置
 
@@ -39,25 +46,18 @@ Context Parallel（上下文并行，CP）是**沿序列维度**切分张量的�
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `convert_to_f32` | `True` | softmax 合并时升到 fp32，避免累加误差 |
+| `convert_to_f32` | `True` | 合并输出、logsumexp 和累积梯度时使用 FP32，减小舍入误差 |
 | `enable_load_balance` | `True` | 是否做重排 |
 | `rotate_method` | `ALL_GATHER` | KV 轮转方式，见 [[allgather-vs-alltoall-kv-rotation]] |
 
-注释里写 `convert_to_f32` "likely always True"，保留只为实验。
+`enable_load_balance` 的初值不能用来判断本次调用会不会重排。两种入口会修改全局配置，详见 [[cp-sequence-sharding]]。
 
-**这是可变全局状态，且被切分入口隐式修改**——见 [[cp-sequence-sharding]] 里的坑。源码自己的 TODO 就写着 "these global variables are going to bite us someday"。
+## 约束与显存边界
 
-## 约束
-
-- 序列长度必须能被 `world_size * 2` 整除（启用负载均衡时）
-- 负载均衡要求 `is_causal=True`，否则 `_templated_ring_attention` 直接抛 `RuntimeError`
-- 多头注意力要求各 head 的 mask 一致（索引张量没有 head 维）
-- 假定 batch 维是 dim 0
-
-## 不同路径的约束与显存边界
+- [[cp-load-balancers]] 区分按整条序列、逐文档和按 Q 块调度的整除条件。均衡索引没有 head 维，各 head 共用同一位置排列。
+- [[ring-attention]] 的因果模式要求本地 Q、K 序列长度相同。若启用负载均衡却设置 `is_causal=False`，SDPA 环形路径抛出 `RuntimeError`。
+- FlexAttention 重建局部掩码时保留输入的 `(Q_BLOCK_SIZE, KV_BLOCK_SIZE)`。全局 Q 长度必须能被 `world_size * Q_BLOCK_SIZE` 整除，[[ptrr-load-balancer]] 另要求两个块大小相等。
 
 变长文档打包时，各 rank 即使分到同样多的 token，面对的因果注意力工作量也可能不同。[[wlb-llm|WLB-LLM]] 将逐文档切分与微批次打包一起评估，图 12 对比了不同粒度的切分策略。
-
-[[2026-07-25-pytorch-cp-source]] 中 `seq_length % (2 * world_size) == 0` 的检查出现在 HeadTail 索引生成片段，不能只凭它推断所有 CP 均衡器和 attention 后端都具有同一约束。PTRR、BlockMask 和因果检查的具体条件分别见 [[ptrr-load-balancer]]、[[cp-sequence-sharding]] 和 [[cp-load-balancers]]；这些笔记中未被原始摘录展示的实现细节仍需核对对应提交。
 
 **形状推导**：假设 Q/K/V 初始均为 `[B,H,512,D]`，两 rank 平分序列，本地 Q 为 `[B,H,256,D]`。若采用 [[allgather-vs-alltoall-kv-rotation]] 所述的 flex 全量 KV 路径，聚合后的 K/V 为 `[B,H,512,D]`。所以输入按序列分片，不意味着 attention 的全部中间缓存按两卡等比例缩小；实际峰值内存需要测量。

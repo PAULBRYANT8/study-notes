@@ -1,12 +1,14 @@
 """Read-only access to the vault's papers, with a local, rebuildable FTS5 index."""
 import argparse
 import hashlib
+import os
 import re
 import sqlite3
 import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -30,19 +32,37 @@ def lookup(name):
     return found[0]
 
 
+def source_link(root, source, note_dir):
+    """Match a raw path, or its short name if it identifies one source location."""
+    ref = source.with_suffix('')
+    names = [ref.as_posix()]
+    if not any(p.stem.casefold() == ref.name.casefold() and p.parent != root/ref.parent and p.is_file()
+               for p in (root/'raw').rglob('*')):
+        names.append(ref.name)
+    wiki = (r'\[\[(?:' + '|'.join(map(re.escape, names)) + r')(?:'
+            + re.escape(source.suffix) + r')?(?=[|#]|\]\])')
+    relative = Path(os.path.relpath(root/source, note_dir)).as_posix()
+    markdown = r'\]\(<?' + re.escape(relative) + r'(?=[#)]|>\))'
+    return re.compile(wiki + '|' + markdown, re.I)
+
+
 def note_path(pdf, slug):
     note = ROOT / 'entity' / (slug + '.md')
-    if note.is_file() and not note.is_symlink():
+    # A dated revision can share its slug with another PDF. In that case
+    # require a source link, even for the conventional entity/<slug>.md.
+    if (note.is_file() and not note.is_symlink()
+            and not any(p != pdf and name == slug for p, name in catalog())):
         return note
-    ref = pdf.relative_to(ROOT).with_suffix('').as_posix()
-    link = re.compile(r'\[\[' + re.escape(ref) + r'(?:\.pdf)?(?=[\]|#])', re.I)
+    links = {}
     matches = []
     for section in ['entity', 'concepts']:
         for candidate in (ROOT/section).rglob('*.md'):
             if candidate.is_symlink() or any(s.startswith('.') for s in candidate.relative_to(ROOT).parts):
                 continue
+            if candidate.parent not in links:
+                links[candidate.parent] = source_link(ROOT, pdf.relative_to(ROOT), candidate.parent)
             text = candidate.read_text(encoding='utf8')
-            if link.search(text) or (section == 'concepts' and f'[[{pdf.stem}' in text):
+            if links[candidate.parent].search(unquote(text)):
                 matches.append(candidate)
     return matches[0] if len(matches) == 1 else None
 

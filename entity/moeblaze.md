@@ -2,7 +2,7 @@
 title: "MoEBlaze：减少专家路由和中间激活产生的显存流量"
 type: entity
 created: 2026-12-01
-updated: 2026-12-21
+updated: 2026-12-22
 tags: [论文, MoE]
 sources:
   - "[[raw/2026-12-01-moeblaze]]"
@@ -107,3 +107,15 @@ SwiGLU 同时需要 $A=XW_1$ 和 $B=XW_2$，再计算 $Y=\mathrm{SiLU}(A)\odot B
 3. [[deepseekmoe]] 在固定专家计算预算下把专家切细，逻辑分配次数随之增加。以其 [16B 配置，第 15 页](../raw/2026-07-30-deepseekmoe.pdf#page=15) 为例，应给路由分支设 $E=64,k=6$，两个共享专家单独计算。MoEBlaze 表 3 的 DeepSeek V3 是另一组形状。两篇没有联合实测，验证组合收益需在相同模型、相同路由和相同硬件上同时记录质量、分发耗时、激活峰值和整步吞吐。
 
 原文：[[raw/2026-12-01-moeblaze|MoEBlaze: Breaking the Memory Wall for Efficient MoE Training on Modern GPUs]]（MLSys 2026）。相关笔记：[[deepseekmoe-vs-moeblaze|专家切细后的路由开销与联合验证方法]]、[[deepseekmoe]]、[[glu-variants-improve-transformer]]、[[dp-fsdp-zero-ep-parallelism]]。
+
+## 把图 2 变成一个可核对的单元测试
+
+取[第 5 页图 2](../raw/2026-12-01-moeblaze.pdf#page=5)里 token 0 的两个结果位置 5 和 7。假设这两处的专家输出分别是标量 4、10，对应门值为 0.25、0.75。归并后应得到 $0.25\times4+0.75\times10=8.5$。若错误地交换两条分支的门值，结果变为 5.5。两个版本的输出形状、元素数和路由计数完全相同，只有检查数值才能抓住错配。数值为教学设定。
+
+(推测) 将该例扩为 PyTorch 测试时，令损失等于这一项输出，两个位置的梯度应分别为 0.25 和 0.75。在昇腾上先用固定索引和门值做同样的前反向对照，再测试重排、按需收集和融合版本，分别记录索引构建开销、临时内存与同步后的整层耗时。论文未提供昇腾结果。
+
+## 自测
+
+**为什么 token 编号 0 值得专门测？** 如果空槽也写 0，按非零值筛选会漏掉这个合法 token。可用独立占用标记或可逆编码，再核验偏移末项和逆映射。
+
+**从 290 ms 到 287 ms，可以说哈希让整层快了四倍吗？** [第 11 页表 5](../raw/2026-12-01-moeblaze.pdf#page=11) 中这一步只把排序换成哈希，耗时降幅约为 $3/290=1.03\%$。跨越多步优化的总收益需要另找相同条件的起点。

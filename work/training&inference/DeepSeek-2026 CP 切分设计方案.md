@@ -1,13 +1,12 @@
+# DeepSeek-V4 CP 切分设计方案
 
-DeepSeek-v4 CP 切分设计方案
-
----
+本文记录早期按单段连续序列切分的 CP 设计及调试过程。下文的顺序切分、对齐约束和回退策略只适用于这套实现。后来的分段计划支持 plain/headtail 和文档打包，见 [[2026-09-22-compressor-cp-design]]。文中伪代码按接口语义说明，未在本次核查中重跑 NPU。
 
 # 一、概述
 
-DeepSeek-v4 的每个 Transformer Block 包含两大组件：**MHC（Multi-Head Hyper-Connections）** 和 **Attention**。
+DeepSeek-V4 的每个 Transformer block 包含注意力和 MoE 前馈子层，两者都通过 [mHC（Manifold-Constrained Hyper-Connections，流形约束超连接）](https://arxiv.org/abs/2512.24880) 混合多路残差流，见 [DeepSeek-V4-Flash 官方实现中的 `Block`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py#L866)。
 CP 切分的挑战主要来自 Attention，不同层的 compress_ratio 决定了序列依赖的范围和通信开销。
-`compress_ratios` 的模式是 `(1, 1, 4, 128, 4, 128, ..., 4, 128, 4)`，共三类 Attention 层：
+本方案采用的 `compress_ratios` 模式是 `(1, 1, 4, 128, 4, 128, ..., 4, 128, 4)`，共三类 Attention 层：
 
 | 层类型                | 序列依赖范围                        | 通信挑战                 |
 | ------------------ | ----------------------------- | -------------------- |
@@ -15,18 +14,17 @@ CP 切分的挑战主要来自 Attention，不同层的 compress_ratio 决定了
 | ratio = 128（C128A） | 全局（但 token 数极少）               | 压缩 KV 的全局 all-gather |
 | ratio = 4（C4A）     | 全局（Lightning Indexer 选 top-k） | 压缩 KV 的全局 all-gather |
 
-**ratio = 1（Window Attention）**：每个 query 只向左看 `window_size=128` 个原始 token，依赖范围纯局部。CP 切分后，rank r 最前面的若干 query 的窗口会跨越到 rank r-1 的末尾，因此只需要一次轻量的 P2P 通信，从前驱 rank 借来末尾 `window_size - 1 = 127` 个 token 的 KV 即可，通信量极小（约 131 KB/层）。
+**ratio = 1（Window Attention）**：每个 query 最多看到自身及之前 127 个原始 token，依赖范围纯局部。CP 切分后，rank r 最前面的若干 query 的窗口会跨越到 rank r-1 的末尾，因此只需要一次轻量的 P2P 通信，从前驱 rank 借来末尾 `window_size - 1 = 127` 个 token 的 KV 即可，单条边界每层的前向载荷为 130,048 字节（`B=1`，KV 宽度 512，每元素 2 字节）。
 
-**ratio = 128（C128A）**：每 128 个原始 token 被 Compressor 压缩为 1 个压缩 token，全局压缩序列极短（例如 seqlen=65536 时仅 512 个压缩 token）。Compressor 使用 `overlap=False`，无跨 group 依赖，不需要 P2P 边界修正。AllGather 的通信量相比 C4A 缩小 32 倍（约 0.5 MB/层），几乎可以忽略。
+**ratio = 128（C128A）**：每 128 个原始 token 被 Compressor 压缩为 1 个压缩 token，全局压缩序列极短（例如 seqlen=65536 时仅 512 个压缩 token）。Compressor 使用 `overlap=False`，无跨 group 依赖，不需要 P2P 边界修正。同样的序列长度和 dtype 下，主压缩 KV 的 AllGather 结果大小为 C4A 的 1/32（本例约 0.5 MiB/层）。原始窗口仍需交换前驱边界。
 
 **ratio = 4（C4A）**：每 4 个原始 token 被 Compressor 压缩为 1 个压缩 token，再由 Lightning Indexer 从全局压缩序列中检索 top-k 个最相关的压缩 token 参与 attention。CP 切分后必须通过 AllGather 将各 rank 的本地压缩 KV 汇聚成全局视图。此外，C4A 的 Compressor 使用 `overlap=True`，相邻压缩 token 之间存在跨 group 依赖，CP 边界处还需要额外的 P2P 边界修正。
 
-**关于 MHC（Multi-Head Hyper-Connections）**
-> [!NOTE] 模型用的是 MHC，不是单头 HC
-> 代码中 `hc_mult=4`，每个 token 的隐藏状态形状为 `[B, S, 4, D]`，即每个位置
-> 维护 4 个并行 stream，这是 MHC（Multi-Head Hyper-Connections）而非单头 HC。
+**关于 mHC 的流数**
+> [!NOTE] `hc_mult` 表示残差流数量
+> 代码中 `hc_mult=4`，整个批次的隐藏状态形状为 `[B, S, 4, D]`。每个 token 对应 4 条宽度为 D 的流，和注意力头数是两个独立参数。
 
-MHC 是纯 **per-token** 的局部操作：HcPre / HcPost 的 Sinkhorn 路由只在同一 token 的 `hc_mult=4` 个 stream 之间做加权混合，**不涉及任何跨 token 的序列交互**。CP 将序列按 token 切分，同一 token 的 4 个 stream 始终在同一 rank 上，因此 MHC **不需要任何 CP 通信**，对 CP 完全透明。
+mHC 对每个 token 独立计算。`hc_pre` 生成聚合权重、回写权重和经 Sinkhorn 归一化的残差混合矩阵，`hc_post` 用后两者合并子层输出和残差。只要一个 token 的 4 条流位于同一 rank，流间混合就无需额外交换跨 CP 的激活。复制参数的梯度仍须按并行策略归约。
 
 ---
 
@@ -34,7 +32,7 @@ MHC 是纯 **per-token** 的局部操作：HcPre / HcPost 的 Sinkhorn 路由只
 
 ## 2.0 序列切分方式：必须使用顺序切分
 
-DeepSeek-V4 CP **只支持顺序切分**（rank r 持有全局序列 `[r*chunk, (r+1)*chunk)`），不支持 HeadTail 交错切分。三条 CP 路径的全局位置计算均依赖：
+本版 DeepSeek-V4 CP **只支持顺序切分**（rank r 持有全局序列 `[r*chunk, (r+1)*chunk)`），不支持 HeadTail 交错切分。三条 CP 路径的全局位置计算均依赖：
 
 ```python
 global_start = cp_rank * chunk_size   # _c1a / _c128a / _c4a 三处均如此
@@ -49,7 +47,7 @@ HeadTail 切分下每个 rank 持有序列的头尾两段，global_start 不再�
 parallelism_cfg.context_parallel_load_balancer = None  # None = 顺序切分
 ```
 
-**运行条件**：训练配置中 `context_parallel_load_balancer` 的实际生效值必须为 `None`；此 patch 已在入口处自动注册，无需手动配置，但任何绕过 patch 的路径都会导致静默的计算错误。
+**运行条件**：训练配置中 `context_parallel_load_balancer` 的实际生效值必须为 `None`；此 patch 已在入口处自动注册，无需手动配置，绕过 patch 时也要确保实际为顺序切分，否则位置和掩码可能静默出错。
 
 ## 2.1 Chunk 对齐约束
 
@@ -77,7 +75,7 @@ def validate_cp_alignment(seq_len: int, cp_size: int) -> None:
 	- chunk % 128 == 0 （C128A Compressor 无截断）
 	- chunk % 4 == 0 （C4A Compressor 无截断）
 	- chunk % 1 == 0 （Window Attention 无特殊要求）
-	常见训练序列（4096 的整数倍）在常用 CP degree（≤32）下均自然满足。
+	4096 的正整数倍在 cp_size 为 1、2、4、8、16、32 时均满足。
 	"""
 	if seq_len % (cp_size * 128) != 0:
 		raise NotImplementedError(
@@ -114,7 +112,7 @@ if (
 
 ### 2.2.2 SparseAttention：增加 window_topk_idxs 参数并保存 _original_forward
 
-原 `SparseAttention.forward()`（`model.py:608`）始终调用 `get_window_topk_idxs(window_size, bsz, seqlen)` 生成本地坐标索引（seqlen = chunk）。对 rank r > 0，`kv_full = [boundary_kv(127) || local_kv(chunk)]` 大小为 127+chunk，但生成的索引范围 `0..chunk-1` 无法访问前 127 个边界 token，窗口 attention 结果错误。
+原 `SparseAttention.forward()`（`model.py:608`）始终调用 `get_window_topk_idxs(window_size, bsz, seqlen)` 生成本地坐标索引（seqlen = chunk）。对 rank r > 0，`kv_full = [boundary_kv(127) || local_kv(chunk)]` 大小为 127+chunk，但原索引仍把 `kv_full[0]`（按序列维计）当作本地第 0 个 token，导致窗口错位。例如 query 0 只取位置 0，漏掉位置 1～127。
 
 **修改内容**：
 
@@ -216,7 +214,9 @@ class BoundaryExchange(torch.autograd.Function):
 
 ## 3.3 AllGatherCompressedKV
 
-前向 AllGather 将各 rank 的本地压缩 KV 汇聚成全局视图，反向自动变成 ReduceScatter。C128A 和 C4A 均复用此组件。
+前向 AllGather 将各 rank 的本地压缩 KV 汇聚成全局视图，反向由这个自定义函数显式执行求和 ReduceScatter。C128A 和 C4A 均复用此组件。
+
+[PyTorch 集合通信接口](https://docs.pytorch.org/docs/2.12/distributed.html#torch.distributed.all_gather_into_tensor) 按首维拼接或堆叠。原示例直接写入 `[B, cp_size * local_len, D]`，当 `B>1` 时会混淆 rank 和 batch 的顺序。下面先让序列维排在最前，反向按相同布局切回各 rank。各 rank 的本地长度须相等。
 
 ```python
 class AllGatherCompressedKV(torch.autograd.Function):
@@ -236,14 +236,14 @@ class AllGatherCompressedKV(torch.autograd.Function):
           
           B, local_len, D = local_kv.shape
           global_kv = torch.empty(
-              B, local_len * ctx.cp_size, D,
+              local_len * ctx.cp_size, B, D,
               dtype=local_kv.dtype,
               device=local_kv.device,
           )
           dist.all_gather_into_tensor(
-              global_kv, local_kv.contiguous(), group=group
+              global_kv, local_kv.transpose(0, 1).contiguous(), group=group
           )
-          return global_kv
+          return global_kv.transpose(0, 1).contiguous()
 
       @staticmethod
       def backward(
@@ -254,23 +254,23 @@ class AllGatherCompressedKV(torch.autograd.Function):
           local_len = global_len // ctx.cp_size
 
           grad_local = torch.empty(
-              B, local_len, D,
+              local_len, B, D,
               dtype=grad_global.dtype,
               device=grad_global.device,
           )
           dist.reduce_scatter_tensor(
-              grad_local, grad_global.contiguous(), group=ctx.group
+              grad_local, grad_global.transpose(0, 1).contiguous(), group=ctx.group
           )
-          return grad_local, None  # group 无梯度
+          return grad_local.transpose(0, 1).contiguous(), None  # group 无梯度
 ```
 
 ## 3.4 cp_window_topk_idxs
 
-CP 切分后，kv_full = [boundary_kv(127) || local_kv(chunk)]（注意：边界 token 数为 `window_size - 1 = 127`，不是 128），原始 `GetWindowTopkIdxs` 基于本地坐标 `0..chunk-1` 生成的索引无法访问边界 token，必须重新计算。
+CP 切分后，kv_full = [boundary_kv(127) || local_kv(chunk)]（注意：边界 token 数为 `window_size - 1 = 127`，不是 128），原始 `GetWindowTopkIdxs` 的本地坐标 `0..chunk-1` 会把部分边界 token 当作本地 token，还会漏掉 `kv_full` 末尾的 127 个位置，必须重新计算。
 
 > [!IMPORTANT] 边界 token 数为 127（`window_size - 1`），不是 128
 > 发送的边界为 `kv[:, -(window_size-1):, :]`，即末尾 127 个 token。
-> 这样 kv_full 大小为 `127 + chunk`，每个 rank 的实现保持一致。
+> 非首 rank 的 kv_full 长度为 `127 + chunk`，rank 0 的长度仍为 `chunk`。
 
 **rank 0**（无前驱）：
 - `kv_full = local_kv`，形状 `[B, chunk, head_dim]`
@@ -278,8 +278,8 @@ CP 切分后，kv_full = [boundary_kv(127) || local_kv(chunk)]（注意：边界
 
 **rank r > 0**（有边界 token）：
 - `kv_full = cat([boundary_kv, local_kv], dim=1)`，形状 `[B, 127+chunk, head_dim]`
-- `kv_full[0:127]` = rank r-1 的末尾 127 个全局 token（全局位置 [r*chunk-127, r*chunk-1]）
-- `kv_full[127+j]` = rank r 的本地 token j（全局位置 r*chunk+j）
+- `kv_full[:, 0:127, :]` = rank r-1 的末尾 127 个全局 token（全局位置 [r*chunk-127, r*chunk-1]）
+- `kv_full[:, 127+j, :]` = rank r 的本地 token j（全局位置 r*chunk+j）
 - 对 query i（全局位置 r*chunk+i），所需 KV 全局窗口 [r*chunk+i-127, r*chunk+i] 映射到 kv_full：
   - r*chunk+i-127 → kv_full[i]
   - r*chunk+i     → kv_full[i+127]
@@ -341,10 +341,10 @@ def cp_window_topk_idxs(bsz: int, chunk: int, window_size: int, cp_rank: int, de
 - rank 0 通过 `kv = kv + boundary_kv.sum(...) * 0.0` 建立对 boundary_kv 的 dummy 依赖，确保 BoundaryExchange.backward 被 autograd 调用（见 §5.5）
 
 第四步：Attention 计算
-	用 q 对 kv_full 做 window attention。rank r>0 时 `sdpa_to_sfa_adapter` 内部自动生成修正后的 `window_topk=[i..i+127]` 并调用 Python SDPA；rank 0 时走 SFA band mode（自然正确）。输出 o [B, chunk, head_dim]。
+	用 q 对 kv_full 做 window attention。rank r>0 时 `sdpa_to_sfa_adapter` 内部自动生成修正后的 `window_topk=[i..i+127]` 并调用 Python SDPA；rank 0 时走 SFA band mode（自然正确）。输出 o [B, chunk, n_local_heads, head_dim]。
 
 > [!NOTE] 为什么发送 127 个边界 token 而非 128
-> Window Attention 中，每个 query 可以向左看 window_size=128 个原始 token。
+> Window Attention 的 128 个位置包含 query 自身。
 > ```
 > rank r 的第 0 个 query（全局位置 r*chunk）：
 >   需要 KV 来自 [r*chunk - 127, r*chunk - 1]  ← 这 127 个在 rank r-1 上
@@ -422,10 +422,10 @@ o = inner_attn.sparse_attn(q, kv_full, inner_attn.attn_sink)
 	C128A 不像 C4A 有 Lightning Indexer，top-k 索引直接用位置关系生成。关键修正：用 rank r 的全局 query 坐标作为 base（而非从 0 开始的本地坐标），生成因果掩码，确保每个 query 只访问自己位置之前的压缩 token。索引值以 kv_full 长度为 offset，与 SparseAttention 的寻址方式对齐。
 
 第八步：SparseAttention
-- 用 q 同时做两路 attention：
+- 同一 query 对两组候选 KV 计算联合注意力（共用包含 sink 的归一化分母）：
   - Window attention：q 对 kv_full 做注意力
   - Compress attention：q 对 causal_kv_compress 做注意力，使用修正后的 compress_topk_idxs
-- 两路结果合并，输出 o [B, chunk, head_dim]
+- 输出投影前得到 o [B, chunk, n_local_heads, head_dim]
 - **注**：C128A 不传 `window_topk_idxs`；`sdpa_to_sfa_adapter` 对 rank>0 自动计算 `window_topk=[i..i+127]` 并走 `_original_forward`（见附录 B）；rank 0 走 SFA band mode
 
 ### 4.2.2 数据流设计
@@ -456,7 +456,7 @@ global_kv_compress: [B, seq_len//128, 512]
 │                                                                                                                          │
 │  SparseAttention(q, kv_full, attn_sink, causal_kv_compress,         │
 │                                  compress_topk_idxs, window_topk_idxs)       │
-│ （compress_topk_idxs 需用全局坐标，见 4.2.3）                         │
+│ （compress_topk_idxs 需用全局坐标，见 4.2.4）                         │
 └────────────────────────────────────────┘
               │     
               ▼ 
@@ -471,11 +471,13 @@ local_kv_compress 形状：[B, chunk//128, 512]
                        = [1, 8192//128, 512]  
                        = [1, 64, 512]
 AllGather 后：[1, 64*cp_size, 512] = [1, 512, 512]
-通信量 = 512 × 512 × 2B(fp16) = 524,288 B ≈ 512 KB/layer（可忽略）
+每 rank 的结果大小 = 512 × 512 × 2 B (FP16) = 524,288 B = 512 KiB
+其中 1/8 已在本地，每 rank 需从其余 7 个 rank 获取 448 KiB 有效数据。
+实际链路流量还取决于 collective 算法和拓扑，以下只比较主压缩 KV 结果。
 
 对比：                                                                                                                                                                       
-  ratio=4  kv_compress AllGather：16 MB/layer
-  ratio=128 kv_compress AllGather：0.5 MB/layer  ← 缩小 32 倍  
+  ratio=4  kv_compress AllGather：16 MiB/layer
+  ratio=128 kv_compress AllGather：0.5 MiB/layer  ← 缩小 32 倍
 ```
 
 ### 4.2.4 compress_topk_idxs 全局坐标修正
@@ -510,16 +512,16 @@ def _get_c128a_compress_topk_idxs(
     return compress_topk.unsqueeze(0).expand(bsz, -1, -1)
 ```
 
-示例验证（seqlen=4096, cp=8, chunk=512, ratio=128）：
+示例验证（seqlen=4096, cp=8, chunk=512, ratio=128）。下面用包含当前 token 的全局前缀长度计数，即从 0 起的全局位置再加 1。可用索引列的是加 offset 前的压缩块编号。
 ```
 rank 0：causal_kv_len = 1*512//128 = 4
-query i=0 全局位置 1 → compress_pos < 1//128=0 → 无可用压缩 token（全 -1）
-query i=127 全局位置 128 → compress_pos < 128//128=1 → 可用 [0]
-query i=511 全局位置 512 → compress_pos < 512//128=4 → 可用 [0,1,2,3]
+query i=0 前缀长度 1 → compress_pos < 1//128=0 → 无可用压缩 token（全 -1）
+query i=127 前缀长度 128 → compress_pos < 128//128=1 → 可用 [0]
+query i=511 前缀长度 512 → compress_pos < 512//128=4 → 可用 [0,1,2,3]
 
 rank 7：causal_kv_len = 8*512//128 = 32
-query i=0 全局位置 3585 → compress_pos < 3585//128=28 → 可用 [0..27]
-query i=511 全局位置 4096 → compress_pos < 4096//128=32 → 可用 [0..31]（全量）
+query i=0 前缀长度 3585 → compress_pos < 3585//128=28 → 可用 [0..27]
+query i=511 前缀长度 4096 → compress_pos < 4096//128=32 → 可用 [0..31]（全量）
 ```
 
 ### 4.2.5 完整前向代码
@@ -643,7 +645,7 @@ C4A Compressor 使用 `overlap=True`，其 `overlap_transform` 使第 i 个压�
 new_tensor[:, 1:, :ratio] = tensor[:, :-1, :, :d]    # group i 混入 group i-1 的数据
 ```
 
-CP 切分后，rank r 的 `compressed_token[0]` 需要 rank r-1 最后一个 group 的数据，但本地看不到，导致错误地填入全 0：
+CP 切分后，rank r 的 `compressed_token[0]` 需要 rank r-1 最后一个 group 的数据，但本地看不到，未修正时会把缺失的 KV 填 0、对应 score 填为 `-inf`：
 ```
 非 CP（正确）：  compressed[0 of rank r] = f(group_k,  group_{k-1})  ✓
 CP 无处理：      compressed[0 of rank r] = f(group_k,  0)            ✗
@@ -652,11 +654,11 @@ CP 无处理：      compressed[0 of rank r] = f(group_k,  0)            ✗
 同理，Indexer 内部的 Compressor（head_dim=128）也使用 `overlap=True`，存在完全相同的问题。
 
 > [!IMPORTANT] rank 0 的 score 初始化必须用 `-inf`，不能用 `0`
-> 原 `overlap_transform` 对 score 使用 `value=float("-inf")` 初始化，使得 rank 0 位置 0 的 overlap 槽权重经 softmax 后接近 0（正确行为）。
+> 原 `overlap_transform` 对 score 使用 `value=float("-inf")` 初始化，在同一归一化组有有限有效分数时，rank 0 首块的这些槽权重恰为 0。
 > 若 `recv_score` 在 rank 0 时为全 0，softmax 后 overlap 槽会得到非零权重，与非 CP 行为不一致，产生训练偏差。
 >
-> softmax(-inf) = e^(-inf) / Z ≈ 0    ← 几乎无贡献，✓
-> softmax(0)    = e^0      / Z = 1/Z  ← 正常的正数权重，✗
+> 若 $0<Z<\infty$，被屏蔽槽的权重为 $e^{-\infty}/Z=0$。
+> 若改填 0，权重则为 $e^0/Z=1/Z>0$，会改变归一化。
 >
 > 所以需要修复：kv 和 score 分两次 BoundaryExchange，各自使用正确的初始值：
 > - `kv`：`init_value=0.0`（与非 CP `overlap_transform value=0` 一致）
@@ -740,7 +742,9 @@ def compressor_forward_with_cp(
 
 Indexer 内部有自己的 Compressor（head_dim=128），对 x 做压缩得到 `k_indexer`。虽然这个内部 Compressor 也使用 overlap=True（理论上存在边界问题），但实现中**直接调用原始非 CP 版 `indexer.compressor(x, freqs_local)`**，而非 `compressor_forward_with_cp`。
 
-原因：若对 Indexer 的 Compressor 也做 `BoundaryExchange`，其 backward 与主 KV 的 `BoundaryExchange.backward` 会在相同的 cp_group 上并发 P2P 通信，在 HCCL 内部抢占同一 communicator 的缓冲区/stream，导致梯度被错误混合（tag 碰撞）。使用本地版本相当于对 group 0 的 overlap slot 填零（与非 CP rank 0 行为类似），引入的误差对辅助 LiLoss 可接受。压缩完成后对结果做 Hadamard 旋转（`rotate_activation`）。
+当时为减少 P2P 通信而保留了此近似路径，压缩后再做 Hadamard 旋转（`rotate_activation`）。(存疑：同组反向通信的收发顺序是否错配，需要各 rank 的通信序列和张量记录，现有材料无法认定为 HCCL tag 碰撞。)
+
+**已知语义差异**：非首 rank 的首块缺少上一个 group 的真实输入，缺失 KV 为 0，score 为 `-inf`。这会改变 `k_indexer`，可能同时影响 top-k 选择、主注意力输出和 LiLoss。要与单卡数学路径对齐，Indexer 也要补齐前驱块，并验证通信顺序及前反向结果。
 
 **第二块：生成 q_indexer 和 weights（纯本地，无通信）**
 
@@ -763,8 +767,7 @@ def indexer_forward_with_cp(
     freqs_local = freqs_cis_global[global_start : global_start + chunk].to(x.device)
 
     # ── k_indexer：直接调用非 CP compressor（纯本地，backward 无 P2P）───
-    # 原因：若用 compressor_forward_with_cp，其 BoundaryExchange.backward 与
-    # 主 KV 的 BoundaryExchange.backward 在同一 cp_group 上并发，引发 HCCL tag 碰撞。
+    # 此历史路径会丢失非首 rank 首块的 overlap 前驱，不能当作精确 CP 参考实现。
     k_indexer = indexer.compressor(x, freqs_local)  # [B, chunk//4, index_head_dim]
     k_indexer = rotate_activation(k_indexer, hadamard_mat)
 
@@ -787,9 +790,9 @@ def indexer_forward_with_cp(
 
 ```python
 # k_indexer 使用独立的 cp_group_indexer（相同 ranks 但独立 PG 句柄）
-# 原因：kv_compress 和 k_indexer 的 AllGather 分别在 cp_group / cp_group_indexer 上；
-# 它们的 backward ReduceScatter 顺序因 rank 而异（causal 裁剪使每个 rank 返回不同量），
-# 若共用同一 PG，两个 ReduceScatter 会争抢同一 HCCL communicator 的内部缓冲区，导致梯度损坏。
+# 这里以独立通信组隔开两条路径。裁剪的反向先把梯度补回全局形状，
+# 因而本地前缀长短并不决定 ReduceScatter 的数据量或调用顺序。
+# 无论使用几个通信组，各 rank 都须保证相应通信顺序匹配。
 global_k_indexer = AllGatherCompressedKV.apply(k_indexer_local, cp_group_indexer)
 # [B, seq_len//4, index_head_dim]
 
@@ -859,7 +862,7 @@ def li_compute_with_cp(
 
 第三步：Indexer 前向（x / qr 已 detach，indexer 参数仍接梯度）
 - 以 detached x 和 qr 为输入调用 `indexer_forward_with_cp`（不套 no_grad），产出三个结果：
-  - k_indexer_local [B, chunk//4, 128]：直接调 `indexer.compressor(x, freqs_local)`（非 CP 版），纯本地，backward 无 P2P（避免 HCCL tag 碰撞）。
+  - k_indexer_local [B, chunk//4, 128]：直接调 `indexer.compressor(x, freqs_local)`（非 CP 版），纯本地，backward 无 P2P，首块近似的影响见 §4.3.4。
   - q_indexer [B, chunk, n_heads, 128]：由 wq_b 对 qr 投影得到，施加全局位置 RoPE。
   - weights [B, chunk, n_heads]：由 weights_proj 对 x 投影得到。
 - 梯度不经过 x/qr 流回主干，但 **LiLoss backward 仍能通过 indexer 自身参数更新权重**。
@@ -884,10 +887,10 @@ def li_compute_with_cp(
 - 然后因果裁剪：rank r 只保留前 (r+1) * chunk//4 个，去掉未来 rank 的数据，得到 causal_kv_compress。
 
 第八步：SparseAttention
-- 用第一步的 q，同时做两路 attention：
+- 用第一步的 q 对两组 KV 做联合注意力（共用包含 sink 的归一化分母）：
   - Window attention：q 对 kv_full 做注意力。rank>0 时 `sdpa_to_sfa_adapter` 走 SFA dummy-padding（C4A compress_ratio=4 不触发 `_original_forward` 回退）
   - Compress attention：q 对 causal_kv_compress 做注意力，使用 offset-free 的 compress_topk_idxs，SFA kernel 直接以此索引 `cmp_kv`
-- 两路结果合并输出 o [B, chunk, head_dim]。
+- 输出投影前得到 o [B, chunk, n_local_heads, head_dim]。
 - LiLoss（辅助损失）由外层 `TransformerBlock.cal_index_loss` 计算，传入 offset-free 的 `compress_topk_idxs` 和裁剪后的 `causal_k_indexer`（长度 = valid_len，与 `causal_kv_compress` 匹配）。
 
 ### 4.3.8 完整前向代码
@@ -932,7 +935,7 @@ def _c4a_forward_with_cp(
         hadamard_mat, cp_rank, cp_size, cp_group, chunk_size, ratio,
     )
 
-    # ── AllGather k_indexer（独立 PG 避免 backward HCCL 竞争，§4.3.5）──
+    # ── AllGather k_indexer（使用独立 PG，§4.3.5）──
     global_k_indexer = AllGatherCompressedKV.apply(k_indexer_local, cp_group_indexer)
     # [B, seq_len//4, index_head_dim]
 
@@ -1111,11 +1114,11 @@ cp_rank>0, compress_ratio == 4 (C4A):       SFA dummy-padding，band mode 覆盖
 
 ---
 
-## 5.3 错误三：`compress_topk_idxs` 偏移语义混乱导致 HCCL REDUCE_SCATTER 超时
+## 5.3 错误三：`compress_topk_idxs` 偏移语义混乱与 HCCL REDUCE_SCATTER 超时
 
 ### 现象
 
-修复错误二后，第一个 step 前向传播正常完成，但在反向传播阶段某个 rank 静默崩溃，导致其他 rank 在 FSDP 的 REDUCE_SCATTER 集合通信中永久等待，触发 300 秒看门狗超时：
+修复错误二后，第一个 step 前向传播正常完成，反向阶段观察到 FSDP 的 REDUCE_SCATTER 触发 300 秒看门狗超时：
 
 ```
 [E420 21:27:54.629452030] [Rank 0] Watchdog caught collective operation timeout:
@@ -1125,15 +1128,15 @@ Timeout(ms)=300000) ran for 300444 milliseconds before timing out.
 
 关键特征：
 
-- **超时发生在 REDUCE_SCATTER**（不是 AllGather）：前向已完成，反向阶段某 rank 崩溃。
-- **NumelIn / NumelOut ≈ 16**：确认 FSDP 规约组包含全部 16 个 rank（dp_shard × cp = 8 × 2），任何一个 rank 在反向崩溃都会导致 rank 0 超时。
-- **无显式 Python 报错**：崩溃在 NPU 内核内部，Python 层没有捕获到异常，rank 0 侧只看到超时。
+- **超时发生在 REDUCE_SCATTER**（不是 AllGather）：这条记录只表明该次规约未按时完成。
+- **NumelIn / NumelOut ≈ 16**：与本次 16 个 rank 的规约组大小一致（dp_shard × cp = 8 × 2）。
+- **无显式 Python 报错**：rank 0 侧只看到超时，不能据此区分对端崩溃、通信顺序错位或其他阻塞。§5.4 和 §5.5 记录了修正索引后仍然出现的同一超时。
 
 ### 根因分析
 
 #### 两条路径对 `compress_topk_idxs` 的索引语义不同
 
-C4A 层 attention 有两条执行路径，对 `compress_topk_idxs` 的索引语义要求截然不同：
+在采用 §5.4 的统一 SFA 方案之前，C4A 层 attention 曾有两条执行路径，对 `compress_topk_idxs` 的索引语义要求不同。下表仅列有效索引，`-1` 表示无效槽。
 
 | 路径 | 触发条件 | 对 `compress_topk_idxs` 的要求 |
 |------|----------|-------------------------------|
@@ -1151,7 +1154,7 @@ C4A 层 attention 有两条执行路径，对 `compress_topk_idxs` 的索引语�
 `li_compute_with_cp` 原来在返回 `compress_topk_idxs` 时叠加了 `offset`：
 
 ```python
-# 错误：返回的是 offset-inclusive 索引 [offset, offset + k)
+# 错误：返回的是 offset-inclusive 索引 [offset, offset + valid_len)
 compress_topk_idxs = torch.where(mask, -1, topk_idxs + offset)
 return compress_topk_idxs, index_score
 ```
@@ -1167,9 +1170,9 @@ _c4a_forward_with_cp 返回元组[1]
           → npu_sparse_lightning_indexer_grad_kl_loss NPU kernel
 ```
 
-NPU kernel 期待 offset-free 的 `[0, valid_len)` 索引，而实际接收的是 `[2048, 3199]`（以 seq=4096、cp=2、rank=1 为例，chunk=2048，offset=2048/4=512，但 topk_idxs 已是全局坐标，叠加更大的偏移）。索引远超 `causal_kv_compress` 的维度，会导致 NPU kernel 非法访存。
+以 `seq=4096、cp=2、cp_rank=1、ratio=4` 为例，`chunk=2048`，`valid_len=4096//4=1024`。`kv_full` 含 127 个前驱 token，故 `offset=2048+127=2175`。直接寻址压缩 KV 的合法索引为 `[0,1024)`，误加偏移后有效索引将落在 `[2175,3199)`，全部越界。`k` 只限制选中个数，不能用作候选索引的上界。
 
-#### 为何崩溃在反向而非前向
+#### 为何 LiLoss 的索引问题可能到反向才暴露
 
 `SparseLightningIndexerGradKLLossWrapper` 采用"延迟计算"设计：
 
@@ -1187,7 +1190,7 @@ class SparseLightningIndexerGradKLLossWrapper(torch.autograd.Function):
         d_query_index, d_key_index, d_weights, loss = ms_npu_sparse_lightning_indexer_grad_kl_loss(...)
 ```
 
-前向传播期间只存储张量，不调用真正的 NPU kernel，因此越界访问不会在前向暴露。真正的 kernel 在反向传播时执行，越界导致 NPU 崩溃，但 Python 层没有对应的异常传播机制，表现为 rank 静默失联，最终触发 rank 0 的 HCCL 超时。
+这个 wrapper 前向只保存张量，反向才执行 LiLoss kernel，故这条路径的非法索引可能到反向才被使用。是否发生设备越界访存以及它与此次超时的因果关系均未核实。
 
 #### 同样受影响的 rank 0 SFA 路径
 
@@ -1195,7 +1198,7 @@ rank 0 走 SFA kernel 路径时，`_c4a_forward_with_cp` 也直接将带偏移�
 
 ### 修复
 
-**核心原则**：`li_compute_with_cp` 始终返回 **offset-free** 索引；`_c4a_forward_with_cp` 在调用 attention 前根据路径按需叠加偏移，而返回元组中的 `compress_topk_idxs` 始终保持 offset-free 供 `cal_index_loss` 使用。
+**核心原则**：`li_compute_with_cp` 始终返回 **offset-free** 索引供 `cal_index_loss` 使用。中间版本仅在 SDPA 回退时为 attention 单独加偏移。下面给出 §5.4 合并后的最终示例，所有 C4A rank 均走 SFA。
 
 #### `li_compute_with_cp` 修改
 
@@ -1211,7 +1214,7 @@ def li_compute_with_cp(
     # ... score 计算、causal mask、topk ...
     mask = topk_idxs >= (base + 1) // ratio
     # offset-free：索引 causal_kv_compress 的 [0, max_valid) 区间
-    compress_topk_idxs = torch.where(mask, -1, topk_idxs)
+    compress_topk_idxs = torch.where(mask, -1, topk_idxs).to(torch.int32)
     return compress_topk_idxs, index_score
 ```
 
@@ -1266,7 +1269,7 @@ compress_topk_idxs（offset-free） ──┬──→ cal_index_loss → li_los
 
 ### 现象
 
-修复错误三后，仍复现完全相同的 REDUCE_SCATTER 超时（SeqNum=13），但 Python 栈显示某些 rank 在反向传播阶段停在 `mhc_triton.py backward → checkpoint recompute → MoE forward → EP AlltoAll`，说明前向已完成，是 backward autograd 图不一致导致 FSDP hook 触发顺序混乱。
+修复错误三后，仍复现完全相同的 REDUCE_SCATTER 超时（SeqNum=13），但 Python 栈显示某些 rank 在反向传播阶段停在 `mhc_triton.py backward → checkpoint recompute → MoE forward → EP AlltoAll`，表明这些 rank 已经进入反向重算，但仅凭栈无法确定各 rank 的集合通信次序。
 
 ### 根因分析
 
@@ -1277,7 +1280,7 @@ cp_rank=0：compress_topk_for_attn = offset-free → SFA kernel（单 Function.b
 cp_rank=1：compress_topk_for_attn += offset     → _original_forward（op 链 backward）
 ```
 
-两条路径的 **backward autograd graph 结构不同**：SFA 是集中触发的 `Function.backward`，SDPA 是一串 op 各自 backward。FSDP2 通过对参数输出挂 hook 驱动 per-group pre-backward unshard 和 post-backward REDUCE_SCATTER，两个 CP rank 之间 hook 触发时机不对齐，FSDP 集合通信死锁。
+两条路径的 **backward autograd graph 结构不同**：SFA 是集中触发的 `Function.backward`，SDPA 是一串 op 各自 backward。FSDP2 通过对参数输出挂 hook 驱动 per-group pre-backward unshard 和 post-backward REDUCE_SCATTER，(推测) 如果两条路径使不同 rank 以不同顺序发起不匹配的集合通信，就可能阻塞。单纯执行时机或计算图结构不同，不足以证明死锁。
 
 ### 修复
 
@@ -1285,20 +1288,18 @@ cp_rank=1：compress_topk_for_attn += offset     → _original_forward（op 链 
 
 在 `sdpa_to_sfa_adapter` 中，C4A rank>0 不再调用 `_original_forward`，而是在 query 前填充 `window_size-1 = 127` 个 dummy zero query，使实际 query j 落在 tensor index `127+j`，SFA band mode 自动覆盖 `kv_full[j..j+127]`（正确的边界窗口），取回有效输出时裁掉前 127 行即可。
 
-此方案中两个 CP rank 的 C4A attention backward 均为单个 `SparseAttnSharedKV.backward`（结构相同），FSDP hook 触发顺序一致，死锁消除：
+此方案统一了 C4A 的核心 attention backward。按 §5.5 记录，此改动后同一超时仍然存在。
 
 ```
 cp_rank=0：SFA kernel（正常 band mode）
 cp_rank=1：SFA kernel（dummy-padding，band mode 覆盖正确窗口）
-→ 两个 rank backward graph 结构完全一致 ✅
+→ 两个 rank 使用同一核心算子，padding 和裁剪等外围节点仍有差异
 ```
 
 同步修改：`_c4a_forward_with_cp` 不再按 rank 条件叠加 offset，直接传 offset-free 的 `compress_topk_idxs`（SFA kernel 对所有 rank 均期待 offset-free 索引）。
 
 > [!NOTE] C1A / C128A rank>0 仍走 `_original_forward`
-> C4A 的 FSDP 死锁是由 li_compute / li_loss 的复杂 backward 引起的。C1A 无 compress KV，
-> C128A 无 li_compute，backward 结构更简单，rank 间差异不会造成 FSDP hook 不对齐，
-> 因此 C1A / C128A rank>0 继续在 `sdpa_to_sfa_adapter` 内部调用 `_original_forward`。
+> C1A 无压缩 KV，C128A 无 LiCompute。这两条路径的窗口及压缩掩码修正见附录 B，仍须单独核对各 rank 的通信序列。
 
 涉及文件：
 - `torchtitan_npu/converters/kernels/deepseek_v4_sfa.py`：`sdpa_to_sfa_adapter` C4A 路径改为 dummy-padding，不再对 C4A rank>0 调用 `_original_forward`
@@ -1310,11 +1311,11 @@ cp_rank=1：SFA kernel（dummy-padding，band mode 覆盖正确窗口）
 
 ### 现象
 
-修复错误四后，同一个 REDUCE_SCATTER（SeqNum=13）仍然超时。错误模式：所有偶数 rank（cp_rank=0）SIGABRT，所有奇数 rank（cp_rank=1）SIGTERM。说明 cp_rank=1 的某些 rank 在 backward 中途永久阻塞，从未到达 REDUCE_SCATTER；cp_rank=0 的 rank 等待超时被 HCCL watchdog 杀死；奇数 rank 随后被 elastic launcher 以 SIGTERM 终止。
+修复错误四后，同一个 REDUCE_SCATTER（SeqNum=13）仍然超时。错误模式：所有偶数 rank（cp_rank=0）SIGABRT，所有奇数 rank（cp_rank=1）SIGTERM。(推测) cp_rank=1 的某些 rank 在 backward 中途阻塞，从未到达 REDUCE_SCATTER；cp_rank=0 的 rank 等待超时被 HCCL watchdog 杀死；奇数 rank 随后被 elastic launcher 以 SIGTERM 终止。
 
 ### 根因分析
 
-`BoundaryExchange.apply` 在前向传播时，rank 0 向 rank 1 发送边界 KV（isend），rank 1 向 rank 0 发送本地边界 KV（isend），双方均 irecv 完成通信。但在**反向传播**时存在不对称：
+按 §3.2 的 `BoundaryExchange.apply`，CP=2 时前向只有 rank 0 向 rank 1 发送边界 KV，rank 1 接收。rank 0 不接收数据，返回初始化的边界张量。原代码在**反向传播**时存在以下不对称：
 
 ```
 rank 1 (cp_rank=1):
@@ -1334,7 +1335,7 @@ rank 0 (cp_rank=0):
 → elastic launcher 杀掉 rank 1 → SIGTERM
 ```
 
-P2P 通信不受 HCCL watchdog 监控，因此 rank 1 的阻塞不会触发 watchdog，只有 rank 0 的 REDUCE_SCATTER 超时才会暴露。
+日志中首先暴露的是 rank 0 的 REDUCE_SCATTER 超时。该版本是否也监控 P2P 操作，需要结合 HCCL 版本和运行配置确认。
 
 ### 修复
 
@@ -1355,7 +1356,7 @@ kv_full = torch.cat([boundary_kv, kv], dim=1) if cp_rank > 0 else kv
 **正确性**：
 - 前向：`* 0.0` 保证 kv 数值不变 ✅
 - backward：rank 0 调用 `BoundaryExchange.backward`，执行 `irecv(from rank 1)`，rank 1 的 `isend` 有了对端，双方均正常完成 ✅
-- 梯度：rank 0 的 `grad_recv=0`（来自 dummy 项），但通过 `irecv` 正确接收 rank 1 计算出的 `grad_send`，作为 `send_tensor`（即 `kv[:, -window_size:, :]`）的真实梯度返回，梯度数学上正确 ✅
+- 梯度：rank 0 的 `grad_recv=0`（来自 dummy 项），但通过 `irecv` 正确接收 rank 1 计算出的 `grad_send`，作为 `send_tensor`（即 `kv[:, -(window_size - 1):, :]`）的真实梯度返回，梯度数学上正确 ✅
 
 注意：`compressor_forward_with_cp` 内的两个 `BoundaryExchange`（kv 和 score）对 rank 0 无此问题，因为 `recv_kv`/`recv_score` 通过 `new_kv[:, 0, :ratio] = recv_kv[:, 0]` 实际参与了计算，autograd 不会剪枝。
 
@@ -1403,7 +1404,7 @@ NPU kernel 要求 `key.size(1) == key_index.size(1)`，但返回元组中位置 
 | cp_rank=0 | `[B, 512, head_dim]`（valid_len=512） | `[B, 1024, idx_dim]`（seq//ratio） |
 | cp_rank=1 | `[B, 1024, head_dim]` | `[B, 1024, idx_dim]` ✅ |
 
-cp_rank=0 传入 512 vs 1024，NPU kernel 在 C++ 层非法访存，直接 SIGSEGV。cp_rank=1 恰好两者都是 1024，不崩溃——这解释了偶数/奇数 rank 的分裂现象。
+`cp_rank=0` 的两个长度分别为 512 和 1024，违反接口约束，`cp_rank=1` 的两个长度均为 1024。这与日志中的 rank 分布吻合。(存疑：缺少底层栈和单因素复现实验，不能仅由 SIGSEGV 断定具体非法访存位置。)
 
 ### 修复
 
@@ -1456,7 +1457,7 @@ sparse_indices = torch.where(
 
 ## B.1 问题现象
 
-在 cp=2 配置下，rank=1（`cp_rank=1`）的 attention 输出 `inner_o` 与 cp=1 对应位置的输出存在显著差异（norm 差约 2.5%），而 cp=0 的输出完全匹配。通过日志确认，差异前的所有输入（`q`、`kv_full`、`kv_compress`、`compress_topk`）在 cp=1/cp=2 之间完全一致，问题纯粹在 attention 计算内部。
+在 cp=2 配置下，rank=1（`cp_rank=1`）的 attention 输出 `inner_o` 与 cp=1 对应位置的输出存在显著差异（norm 差约 2.5%），而 `cp_rank=0` 的输出匹配。对齐比较需要先把 `q`、`kv_full`、`kv_compress`、`compress_topk` 映射到相同全局位置。单卡和分片后的窗口长度、索引偏移可以不同，不能直接要求原始张量完全一致。
 
 ## B.2 根因分析
 
@@ -1484,10 +1485,10 @@ window_topk = (base + win_off).unsqueeze(0).expand(B, -1, -1)     # [B, S, W]
 
 | | 全局位置 | tensor 位置（padding 后） | 可见压缩 token 数 |
 |---|---|---|---|
-| query `i`（正确） | `2048 + i` | — | `⌊(2048+i+1)/128⌋ ≈ 16 + i//128` |
+| query `i`（正确） | `2048 + i` | — | `⌊(2048+i+1)/128⌋ = 16 + (i+1)//128` |
 | query `i`（实际） | — | `127 + i` | `⌊(127+i+1)/128⌋ = 1 + i//128` |
 
-rank=1 的每个 query 仅能看到约 1～17 个压缩 token，而正确值约为 16～32 个，造成 attention 漏掉大量全局上下文。
+按上述位置规则，`i=0..2047` 时 rank 1 的每个 query 只能看到 1～16 个压缩 token，而正确值为 16～32 个，造成 attention 漏掉大量全局上下文。
 
 ## B.3 尝试方案 Option A（失败）
 
@@ -1504,7 +1505,7 @@ kernelName=SparseAttnSharedkvMetadata, errorCode=0x2a
 [aicpu exception] Kernel task happen error, retCode=0x2a
 ```
 
-**结论**：`SparseAttnSharedkvMetadata` 硬件核在 `cmp_ratio=128` 时不支持显式稀疏索引（`topk > 0`），这是硬件层面的限制，无法在 Python/算子调用层绕过。Option A 不可行。
+**结论**：本次 `cmp_ratio=128` 配合显式稀疏索引（`topk > 0`）的调用未通过，故当时放弃 Option A。仅凭上述错误码无法区分硬件限制、算子版本和调用参数问题。
 
 ## B.4 最终方案 Option B（已合入）
 

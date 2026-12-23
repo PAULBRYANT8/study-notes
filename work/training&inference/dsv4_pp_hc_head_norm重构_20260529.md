@@ -8,12 +8,14 @@
 
 ---
 
-## 1. 背景:DeepSeek-V4 是超连接(Hyper-Connections / MHC)模型
+后续 [合入提交 `6e06c18`](https://gitcode.com/cann/torchtitan-npu/commit/6e06c187762c66520b45162c2a4e320b36520d38) 保留了末层聚合，PP 入口直接使用 `pipeline_llm`，`input_ids` 由 `extra_kwargs` 注入，TP 的参数注册和布局转换收进 `HcHeadParallelStyle`。第 3 节记录的是基于 `0a70af2` 的重构过程，和更早的 [[DeepSeekV4 PP 通用修复方案]] 分属不同阶段。
+
+## 1. 背景:DeepSeek-V4 采用流形约束超连接（mHC）
 
 DeepSeek-V4 的残差流不是普通的 `[B, S, D]`,而是带了一个"超连接多路"维度 `hc_mult`:
 
 - `tok_embeddings` 之后,隐藏态被扩展成 `[B, S, hc_mult, D]`;
-- **每个 transformer block 的输入/输出都是 `[B, S, hc_mult, D]`**(block 内部用 `hc_pre`/`hc_post` + 各自的 `hc_attn_*`/`hc_ffn_*` 参数维护这 `hc_mult` 条并行残差流);
+- **主干 block 内部的残差流保持 `[B, S, hc_mult, D]`**，本次重构后，最后一个主干 block 在返回前还会执行出口聚合(block 内部用 `hc_pre`/`hc_post` + 各自的 `hc_attn_*`/`hc_ffn_*` 参数维护这 `hc_mult` 条并行残差流);
 - `hc_head` 做**出口聚合**:把 `hc_mult` 条流坍缩回 `[B, S, D]`,再走 `norm` → `output` 出 logits。
 
 有**两类**名字相近但完全不同的 "hc" 参数,别混:
@@ -26,7 +28,7 @@ DeepSeek-V4 的残差流不是普通的 `[B, S, D]`,而是带了一个"超连接
 - 主干:一份 `hc_head`;
 - 每个 MTP 模块:**各自**的 `mtp_hc_head` + `mtp_norm`,且**在 MTP 模块自己的 forward 内部**调用,返回 `(prev_embed, normed)`。
 
-这一点很重要:**MTP 不再共享主干 hc_head**,所以后面动主干 hc_head 的位置,完全不影响 MTP。
+这一点很重要:**MTP 不再共享主干 hc_head**。只要主干交给 MTP 的 `prev_embed` 数值和形状不变，就不必一起移动 `mtp_hc_head`。合入版 `6e06c18` 仍显式拒绝同时启用 MTP 和 PP。
 
 ---
 
@@ -42,7 +44,7 @@ PP 切分依赖上游 `pipeline_module_split` + `generate_llm_fqn_per_model_part
 
 ### scheme ② 为什么崩(FSDP 箱子开关时机)
 
-FSDP2 把参数按模块分"箱子"(FSDP 单元),**只在某个箱子的"主人模块"开始 forward 的那一刻才 all-gather 该箱子的参数,算完即拆回**。上游 `apply_fsdp`(`llama4/.../parallelize.py`)把 `[model.norm, model.output]` 包成**一个箱子**。
+FSDP2 把参数按模块分"箱子"(FSDP 单元),常规路径由所属模块的前向 pre-hook 确保参数已 all-gather，还可提前预取。前向结束后是否重新分片取决于 `reshard_after_forward`，见 [PyTorch FSDP2 文档](https://docs.pytorch.org/docs/2.12/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard)。上游 `apply_fsdp`(`llama4/.../parallelize.py`)把 `[model.norm, model.output]` 包成**一个箱子**。
 
 scheme ② 把 hc_head 挂在 `norm` 下 → 它的参数归 `[norm, output]` 这个箱子;但调用顺序是先 `hc_head(h)` 再 `norm(h)`,**hc_head 跑的时候 norm.forward 还没开始,箱子没 all-gather**,于是 hc_head 参数还是 sharded(DTensor),和普通激活一混就报:
 ```
@@ -54,7 +56,7 @@ RuntimeError: got mixed torch.Tensor and DTensor
 
 ### 为什么"进最后一层"就对了
 
-让 hc_head **在最后一个主干 layer 的 forward 内部**运行:调用 `last_layer(h)` → 触发该 layer 的 `__call__` → 前置钩子先 all-gather 这个 layer 的箱子(含 hc_head 参数)→ 再跑 layer.forward,此刻 hc_head 参数已拼齐(普通 Tensor)。**这正是 MTP 的 `mtp_hc_head` 的做法**(在 MTP 模块自己 forward 内调用)。而且 MTP 已解耦,主干 hc_head 怎么动都不影响它。
+让 hc_head **在最后一个主干 layer 的 forward 内部**运行:调用 `last_layer(h)` → 触发该 layer 的 `__call__` → 前置钩子先 all-gather 这个 layer 的箱子(含 hc_head 参数)→ 再跑 layer.forward,此刻 hc_head 参数已解除 FSDP 分片（原本是普通 Tensor 时恢复为普通 Tensor，叠加 TP 时可仍为 DTensor）。**这正是 MTP 的 `mtp_hc_head` 的做法**(在 MTP 模块自己 forward 内调用)。这里要求 `hc_head` 由该 layer 的 FSDP 单元管理。
 
 ---
 
@@ -89,17 +91,17 @@ hc_head 进 layer 后 root 结构变成纯 `{tok_embeddings, layers, norm, outpu
 
 ---
 
-## 4. 为什么这样能同时满足 FSDP + PP + MTP
+## 4. FSDP、PP 与独立 MTP 路径的适配条件
 
 | | FSDP(EP) | PP 切分 | MTP |
 |---|---|---|---|
-| hc_head 在最后一层 forward 内聚合 | ✅ 该 layer 箱子开时参数已拼齐 | ✅ root 结构通用,零 splice;最后一层随通用切分进最后 stage | ✅ MTP 各自 `mtp_hc_head`,与主干 hc_head 无关 |
+| hc_head 在最后一层 forward 内聚合 | ✅ 该 layer 箱子开时参数已拼齐 | ✅ root 结构通用,零 splice;`hc_head` 跟随末个主干层。若最后 stage 只含 `norm/output`，需要从上一 stage 接收已聚合的三维激活 | ✅ MTP 各自 `mtp_hc_head`,与主干 hc_head 无关 |
 
 ---
 
 ## 5. 好处
 1. **PP 切分零定制**:删掉 ~150 行 splice/validate,降低上游同步维护成本;
-2. **FSDP 天生正确**:hc_head 在 owning 模块 forward 内运行,参数按需 all-gather;
+2. **FSDP 参数使用时机与所属模块一致**:hc_head 在 owning 模块 forward 内运行,参数按需 all-gather;
 3. **不连累 MTP**:MTP 已解耦,主干 hc_head 独立处理;
 4. **语义清晰**:和 MTP 的 `mtp_hc_head` 同构(都在各自 block forward 内做出口聚合)。
 
@@ -114,12 +116,12 @@ hc_head 进 layer 后 root 结构变成纯 `{tok_embeddings, layers, norm, outpu
 1. **能跑通**:`bash scripts/run_train_deepseekv4.sh`(EP+FSDP),确认 loss 正常、无 DTensor 报错;
 2. **checkpoint**:FQN 变 `layers.{n-1}.hc_head.*`,确认 HF 权重经 adapter 能加载/导出;
 3. **TP(tp>1)**:hc_head TP 已搬进按层循环,但 block 内布局与 norm/输出侧的交互**需实测**(代码注释已标注);
-4. **PP(pp>1)**:确认最后一层(含 hc_head)被通用切分正确放到最后 stage;
+4. **PP(pp>1)**:确认 `hc_head` 跟随末个主干层且只执行一次。若与 `norm/output` 分属不同 stage，额外核对跨 stage 的激活形状；
 5. loss 对比:`--debug.seed=42 --debug.deterministic`(结构重构、数学等价,但参数布局变了)。
 
 ---
 
 ## 7. 注意:checkpoint 不向后兼容
 旧布局参数 FQN 是 `hc_head.*`(root),新布局是 `layers.{n-1}.hc_head.*`。
-- 从 **HF 权重**经 `state_dict_adapter` 加载:已更新映射,直接可用;
-- 从**旧的、按旧 FQN 存的 torchtitan checkpoint** 加载:需要做一次 key 迁移(`hc_head.* → layers.{n-1}.hc_head.*`)。
+- 从 **HF 权重**经 `state_dict_adapter` 加载:已更新映射，仍需按第 6 节验证实际加载和导出;
+- 从**旧的、按旧 FQN 存的 torchtitan checkpoint** 加载:需要做一次 key 迁移(`hc_head.* → layers.{n-1}.hc_head.*`)。若恢复完整训练状态，还需核对优化器状态中使用参数 FQN 的字段。

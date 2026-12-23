@@ -2,12 +2,14 @@
 title: 大模型通信与并行切分
 type: query
 created: 2026-08-31
-updated: 2026-08-31
+updated: 2026-12-22
 tags: [ai-infra, distributed, tp, pp, dp, cp, fsdp, zero, ep, communication]
 sources:
   - "[[tensor-parallel]]"
   - "[[context-parallel]]"
   - "[[pipeline-parallel]]"
+  - https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html
+  - https://docs.pytorch.org/docs/2.10/distributed.html#torch.distributed.all_to_all_single
 ---
 
 # 大模型通信与并行切分
@@ -18,9 +20,9 @@ sources:
 
 | 原语 | 输入/输出直觉 | 常见用途 | 主要代价 |
 | --- | --- | --- | --- |
-| AllReduce | 每个 rank 有一份分片，最后每个 rank 得到相同结果 | 梯度同步、部分结果求和 | 数据量和同步等待较大 |
+| AllReduce | 各 rank 对同形状输入逐元素归约，每个 rank 得到完整结果 | 梯度同步、部分结果求和 | 数据量和同步等待较大 |
 | AllGather | 每个 rank 持有一段，最后每个 rank 得到完整张量 | 参数/激活拼接、KV 交换 | 瞬时显存和链路压力 |
-| ReduceScatter | 先求和，再给每个 rank 一段结果 | ZeRO/FSDP 梯度或参数分片 | 依赖分片布局 |
+| ReduceScatter | 先归约，再给每个 rank 一段结果 | ZeRO-2/3、FSDP 梯度分片 | 依赖分片布局 |
 | AllToAll | 每个 rank 向所有 rank 发送不同片段 | MoE token dispatch、部分 CP | 消息多、对拓扑敏感 |
 | Broadcast | 一个 rank 的数据复制到所有 rank | 初始化、控制信息 | 根 rank 或链路可能成为瓶颈 |
 
@@ -38,7 +40,7 @@ sources:
 
 - **AllGather**：每个 rank 最终得到 `[X_0, X_1, X_2, X_3]`，不做加法，输出规模约为单个输入的 4 倍。
 - **ReduceScatter**：先计算 $S=[\sum_i a_i,\sum_i b_i,\sum_i c_i,\sum_i d_i]$，然后 rank 0 得到 $S$ 的第一个片段，rank 1 得到第二个片段，以此类推。
-- **AllReduce**：每个 rank 最终都得到完整的 $S$；如果语义要求平均梯度，再额外除以 $P$。
+- **AllReduce**：每个 rank 最终都得到完整的 $S$；若手动使用 SUM 求等权平均，还要除以 $P$。DDP 默认已做平均，不能再除一次。
 
 在常见的 ring 实现中，AllReduce 通常可以理解为 ReduceScatter 阶段加 AllGather 阶段的组合；这是实现上的分解，不代表三者的 API 输入输出可以直接互换。实际通信量还取决于 local/global tensor 的定义、算法、分桶和拓扑。
 
@@ -50,9 +52,9 @@ sources:
 | 每个 rank 只有一片，后续计算需要完整张量 | AllGather | FSDP/ZeRO 参数使用前聚合、拼接分片激活或 KV |
 | 只需要全局归约结果的一片，避免复制完整结果 | ReduceScatter | FSDP/ZeRO 梯度分片、分片优化器更新 |
 
-一个实用判断方法：**要不要加法？**不要加法但要完整数据，选 AllGather；要加法且每个 rank 都要完整结果，选 AllReduce；要加法但每个 rank 只需负责一片，选 ReduceScatter。若只有一个指定 rank 需要归约结果，应考虑 `Reduce`，不要无谓使用 AllReduce。
+一个实用判断方法：**要不要逐元素归约？** 只需拼接各 rank 的数据时选 AllGather。若需要求和、取最大值等归约操作，每个 rank 都要完整结果时选 AllReduce，只需其中一段时选 ReduceScatter。若只有一个指定 rank 需要归约结果，应考虑 `Reduce`，不要无谓使用 AllReduce。
 
-在 [[dp-fsdp-zero-ep-parallelism]] 中，DP/DDP、FSDP 和 ZeRO 的显存差异，本质上就和这三种输出形态有关：DDP 保留完整梯度，FSDP/ZeRO 更倾向于保留 ReduceScatter 后的梯度分片，并在参数真正参与计算前按需 AllGather。
+在 [[dp-fsdp-zero-ep-parallelism]] 中，DP/DDP、FSDP 和 ZeRO 的显存差异，本质上就和这三种输出形态有关：DDP 保留完整梯度。ZeRO-2 开始分片保存归约后的梯度，ZeRO-3 和全分片 FSDP 还要在计算前按需聚合参数。
 
 Ring、tree、分层算法是实现策略，不是新的语义。实际性能取决于消息大小、rank 拓扑、链路拥塞、融合/分桶和同步点。
 
@@ -62,14 +64,14 @@ Ring、tree、分层算法是实现策略，不是新的语义。实际性能取
 - **PP**：按层切模型，以 micro-batch 隐藏通信和计算；气泡、调度和激活保存是关键，见 [[pipeline-parallel]]。
 - **DP**：每个 rank 处理不同样本，梯度或参数需要同步。
 - **FSDP/ZeRO**：进一步切分参数、梯度和优化器状态，以通信换显存；详见 [[dp-fsdp-zero-ep-parallelism]]。
-- **CP/SP**：沿 sequence 维切激活或 attention 工作量，长序列时尤其依赖负载均衡，见 [[context-parallel]]、[[cp-load-balancers]]。
+- **CP 与 SP**：[[context-parallel|CP]] 分担同一序列的注意力计算，需要处理跨片依赖和 [[cp-load-balancers|负载均衡]]。TP 中常说的 [[sequence-parallel|SP]] 把归一化、dropout 等逐 token 计算分给各卡，通常复用 TP 通信组。
 - **EP**：按 expert 切分，token dispatch 通常需要 AllToAll；热点 expert 会造成负载倾斜，详见 [[dp-fsdp-zero-ep-parallelism]]。
 
 组合并行时要回答：哪个维度被切、哪个布局在模块边界可见、通信发生在何时、是否能和 GEMM/attention 重叠、失败后如何恢复。
 
 ## 拓扑和重叠
 
-- 节点内：PCIe、NVLink 或 HCCS；节点间：RDMA、RoCE 或 InfiniBand。
+- 节点内：PCIe、NVLink 或 HCCS；节点间可通过 InfiniBand 或 RoCE 等方式使用 RDMA。
 - 先画物理拓扑，再决定 TP/PP/EP 的 rank 映射；把高频、大消息的通信放到带宽更高的局部链路。
 - 用 bucket、stream、event 和异步 collective 组织“通信—计算”流水，但要明确依赖，避免为了重叠引入隐式同步。
 - 记录 payload、启动次数、有效带宽、等待时间和 overlap ratio，而不是只看 collective 的平均耗时。
@@ -77,7 +79,7 @@ Ring、tree、分层算法是实现策略，不是新的语义。实际性能取
 ## Hang 与性能下降排查
 
 1. 核对 world size、rank、local rank、通信组成员和每个 rank 的 collective 顺序。
-2. 确认所有 rank 的 shape、dtype、device 和控制流一致；一个 rank 提前返回就可能让其他 rank 永久等待。
+2. 按原语核对组内调用顺序、dtype、设备映射和收发数量。AllReduce 要求等长输入，变长 AllToAll 则要求每对发送端和接收端的切分数量匹配。不同 rank 通常使用各自的本地设备号。
 3. 区分初始化失败、网络/拓扑问题、设备 kernel 未完成和 host 线程阻塞。
 4. 关闭 overlap、缩小 world size、改单机单卡，再逐层恢复变量。
 5. 对比单次大通信和多次小通信，判断是带宽不足、启动开销还是分桶策略问题。

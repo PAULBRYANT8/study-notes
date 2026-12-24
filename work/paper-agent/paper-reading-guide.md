@@ -2,23 +2,11 @@
 
 在 Obsidian 里打开 [[index]]，从「Papers」进入单篇笔记，从「Comparisons」进入对比。原 PDF 留在 `raw/`，笔记里的「第几页、表几」链接可以直接跳到原文。只想查资料时，下面的本地命令就够用。
 
-## 把文章放进 raw 就能记笔记
+## 按需总结文章
 
-本机 Codex 的「新增文献自动精读入库」任务在每小时第 10 分钟扫描 `raw/` 及其子目录，沿用当前 ChatGPT 账号。保持电脑开机、Codex 应用运行并处于登录状态。任务会使用该账号的 Codex 额度。错过检查时，仍在目录中的待处理文件会在后续运行中被发现。
+把 PDF、Markdown 或网页存档放入 `raw/` 后，在 Codex 中指定文章，说「给这篇文章总结一下」即可。新增文件不会触发定时扫描或生成笔记。
 
-1. 把 PDF、Markdown、网页存档或其他文章复制到 `raw/`，无需启动 Harness。文件稳定至少 90 秒后才进入自动处理。临时文件、隐藏文件和符号链接会跳过。
-2. 任务读取 `.dsh/skills/paper-review.md` 的最新版本。完整精读按下方十项核对，普通技术文章用真实示例、实现约束和反例解释适用范围。摘要与实验只在原文提供时记录。
-3. 新笔记通常放在 `entity/`，概念资料按库规放入 `concepts/`。同文多版本、PDF 与配套网页或 Markdown 优先合并。保留个人批注并更新相关双链、[[index]] 和 [[log]]。
-4. 原文保留原样。按文件内容去重，已读文件改名或复制不会重复生成笔记。旧资料在启用时已建立基线。阅读失败、仍缺附件或笔记核验不通过的文件继续保留待办。已确认的非文章可注明原因排除。
-
-查看当前待办可以运行以下命令。`--now` 会把刚复制的文件也列出来，只做检查，不会改笔记。
-
-```bash
-cd /home/zhangwei/文档/study-notes
-python3 work/paper-agent/inbox.py pending --now
-```
-
-如需马上入库，可以直接在 Codex 中说「现在处理 raw 中的新增文章，按本库 paper-review 模板写回并核验待办」。自动任务的完成记录保存在本机 `work/paper-agent/.local/processed.json`，首次完成新文章后创建，独立于全文检索缓存。不要删除该记录或重新生成 `initial-raw.json`，否则可能重复处理或跳过尚未阅读的文件。
+默认只在对话中返回这篇文章的总结。需要写入知识库时，可以说「总结这篇文章并保存到笔记库」。保存时按 [.dsh 论文精读模板](../../.dsh/skills/paper-review.md) 核对原文和已有笔记，保留原文与个人批注，更新相关双链、[[index]] 和 [[log]]。
 
 ## 每篇精读可以查到什么
 
@@ -75,7 +63,7 @@ python3 work/paper-agent/papers.py render moeblaze 10-11
 
 ## 沿用已登录 ChatGPT 的 Codex
 
-默认命令先用 `codex login status` 确认登录方式，再通过官方 `codex exec` 读取同一份精读模板。命令行以只读方式返回草稿，自动任务负责写回知识库。此路径不需要配置 `OPENAI_API_KEY`。使用模型时会将选定的文献材料和相关上下文提交给当前账号的模型服务，只放入适合处理的材料。
+默认命令先用 `codex login status` 确认登录方式，再通过官方 `codex exec` 读取同一份精读模板。命令行以只读方式返回草稿。此路径不需要配置 `OPENAI_API_KEY`。使用模型时会将选定的文献材料和相关上下文提交给当前账号的模型服务，只放入适合处理的材料。
 
 ```bash
 cd /home/zhangwei/文档/study-notes
@@ -113,4 +101,4 @@ npm install --prefix "$PWD/work/paper-agent/.runtime" --ignore-scripts --no-audi
 (cd work/paper-agent && python3 -m unittest -v)
 ```
 
-已通过当前 ChatGPT 账号实际读取 MAS-GPT 第 6 页表 1，返回 MAS-GPT 65.47 和自洽投票 61.58。新增文章检测与登记通过隔离测试。两项定时任务独立运行。
+已通过当前 ChatGPT 账号实际读取 MAS-GPT 第 6 页表 1，返回 MAS-GPT 65.47 和自洽投票 61.58。

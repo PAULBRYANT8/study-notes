@@ -2,12 +2,13 @@
 title: Kernel 接入与性能工程
 type: query
 created: 2026-08-31
-updated: 2026-12-22
+updated: 2026-12-24
 tags: [ai-infra, kernel, ascendc, triton, cuda, profiling, optimization]
 sources:
   - "[[swiglu-group-接入复盘]]"
   - "[[inplace-partial-rotary-mul-接入复盘]]"
   - "[[accelerator-architecture]]"
+  - "[[rsi-kernel]]"
 ---
 
 # Kernel 接入与性能工程
@@ -36,6 +37,7 @@ Kernel 工程的基本闭环是“定义语义 → 选数据布局 → 设计 ti
 - profiler 至少观察：设备 kernel 时间、HBM/片上带宽、利用率、occupancy、同步、layout conversion、host launch。
 - 固定 warmup、重复次数、shape、dtype、频率和同步方式；报告 p50/p90/p99 或均值+方差。
 - 对比 baseline 时保留正确性误差、显存峰值和端到端吞吐，避免“局部变快、全局变慢”。
+- 对依赖输入数值选择执行路径的算子，还要核对分支命中率。[[rsi-kernel|RSI-Kernel]] 的 KDA 案例中，同形状的合成输入从未走稳定前代求解分支，真实请求中约 76.9% 的注意力头与序列块组合走了这条路径。[原文第 29 页附录 I.3](../../raw/2026-12-24-rsi-kernel.pdf#page=29)
 
 ## 当前工作可沉淀的案例
 

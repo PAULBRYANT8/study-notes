@@ -2,7 +2,7 @@
 title: 大模型通信与并行切分
 type: query
 created: 2026-08-31
-updated: 2026-12-22
+updated: 2026-12-24
 tags: [ai-infra, distributed, tp, pp, dp, cp, fsdp, zero, ep, communication]
 sources:
   - "[[tensor-parallel]]"
@@ -75,6 +75,8 @@ Ring、tree、分层算法是实现策略，不是新的语义。实际性能取
 - 先画物理拓扑，再决定 TP/PP/EP 的 rank 映射；把高频、大消息的通信放到带宽更高的局部链路。
 - 用 bucket、stream、event 和异步 collective 组织“通信—计算”流水，但要明确依赖，避免为了重叠引入隐式同步。
 - 记录 payload、启动次数、有效带宽、等待时间和 overlap ratio，而不是只看 collective 的平均耗时。
+
+以 [[ring-attention#为什么先发起通信，首轮本地计算就有机会与它重叠？|Ring Attention 的首轮计算]] 为例，先提交 KV all-gather，再计算本地 SDPA，取远端分片时才等待。读设备时间线时，可分别看本地计算覆盖了多久的通信、下一轮还等了多久。
 
 ## Hang 与性能下降排查
 

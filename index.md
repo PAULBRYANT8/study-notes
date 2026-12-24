@@ -34,6 +34,7 @@
 - [[hexiscale|HexiScale]] — 异构副本如何划分批量、并行度和梯度同步组
 - [[moeblaze|MoEBlaze]] — 用双向索引减少专家路由副本，核对单层计时和显存口径
 - [[charon|Charon]] — 从算子图和链路争用预测训练与推理时间，辨别误差范围
+- [[rsi-kernel|RSI-Kernel]] — 从硬件实测提炼算子优化规则，检验继承规则能否让下一代搜索更有效
 
 #### 多智能体训练与编排
 
@@ -77,7 +78,7 @@
 - [[tp-module-sharding]] — 用 ParallelStyle 指定参数切法与模块边界的输入输出布局
 - [[context-parallel]] — 沿序列维切分的并行方式，长序列训练的显存解法
 - [[cp-sequence-sharding]] — 可选重排、连续分片、BlockMask 块大小约束和原始顺序的还原
-- [[ring-attention]] — Q 固定、KV 轮转一圈，用 logsumexp 增量合并
+- [[ring-attention]] — 以四卡为例，解释 KV 打包、全量缓存、通信重叠和局部 SDPA 的合并
 
 ## Comparisons
 
@@ -101,7 +102,7 @@
 ## Raw
 
 - 生产训练、诊断与容错：[[2026-12-01-megascale|MegaScale]]、[[2026-12-01-llama-3-herd|Llama 3 技术报告]]、[[2026-12-01-understanding-stragglers|Understanding Stragglers]]、[[2026-12-01-traincheck|TrainCheck]]、[[2026-12-01-aegis|AEGIS]]、[[2026-12-01-sdchunter|SDCHunter]]、[[2026-12-01-trainmover|TrainMover]]、[[2026-12-01-opguard|OpGuard]]、[[2026-12-01-robustrl|RobustRL]]
-- 并行训练、算子与性能建模：[[2026-12-01-wlb-llm|WLB-LLM]]、[[2026-12-01-pipefill|PipeFill]]、[[2026-12-01-flextrain|FlexTrain]]、[[2026-12-01-zorse|Zorse]]、[[2026-12-01-hexiscale|HexiScale]]、[[2026-12-01-moeblaze|MoEBlaze]]、[[2026-12-01-charon|Charon]]
+- 并行训练、算子与性能建模：[[2026-12-01-wlb-llm|WLB-LLM]]、[[2026-12-01-pipefill|PipeFill]]、[[2026-12-01-flextrain|FlexTrain]]、[[2026-12-01-zorse|Zorse]]、[[2026-12-01-hexiscale|HexiScale]]、[[2026-12-01-moeblaze|MoEBlaze]]、[[2026-12-01-charon|Charon]]、[[2026-12-24-rsi-kernel|RSI-Kernel]]
 - 多智能体训练与编排：[[2026-12-01-dr-mas|Dr. MAS]]、[[2026-12-01-mas-gpt|MAS-GPT]]、[[2026-12-01-malt|MALT]]、[[2026-12-01-mas-orchestra|MAS-Orchestra]]
 - [[2026-11-19-xapp215-hdl-arithmetic]] — Xilinx XAPP215 原始 PDF 与来源信息
 
@@ -109,6 +110,7 @@
 - [[2026-07-30-deepseekmoe]] — DeepSeekMoE arXiv v1 PDF、摘要页面快照与书目信息
 - [[2026-07-27-glu-variants-improve-transformer]] — 《GLU Variants Improve Transformer》arXiv v1 PDF 存档与书目信息
 - [[2026-12-23-pytorch-distributed-source]] — PyTorch 2.17.0a0 的 DTensor、TP、CP 源码和测试入口，提交 `1b239e6a4a8`
+- [[2026-12-23-ring-attention-checks]] — CPU 验证 KV 视图与四个分片的 24 种 SDPA 合并顺序
 - [[2026-07-26-pytorch-tp-source]] — PyTorch 2.14.0a0 的 TP 历史快照，提交 `a07d9d50489`
 - [[2026-07-25-pytorch-cp-source]] — PyTorch 2.14.0a0 的 CP 历史快照，提交 `a07d9d50489`
 

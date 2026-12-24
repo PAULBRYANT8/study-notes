@@ -55,12 +55,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "work/isp/Linux 内核 MMU 机制.md",
+                "file": "entity/rsi-kernel.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "Linux 内核 MMU 机制"
+              "title": "rsi-kernel"
             }
           }
         ],
@@ -240,14 +240,18 @@
       "codex-for-obsidian:Open Codex for Obsidian": false
     }
   },
-  "active": "11d1a4e937317396",
+  "active": "7e0d5edf54c2c896",
   "lastOpenFiles": [
-    "entity/rsi-kernel.md",
+    "entity/infinite-isp.md",
+    "raw/2026-12-24-infinite-isp.md",
+    "raw/2026-12-24-infinite-isp.pdf",
+    "log.md",
     "raw/2026-12-24-rsi-kernel.md",
+    "work/isp/Linux 内核 MMU 机制.md",
+    "entity/rsi-kernel.md",
     "raw/2026-12-24-rsi-kernel.pdf",
     "work/isp/Makefile常用语法与Kbuild笔记.md",
     "work/isp/ISP数据通路与格式转换-Sensor到VICAP再到VIPROC.md",
-    "work/isp/Linux 内核 MMU 机制.md",
     "concepts/ring-attention.md",
     "raw/2026-07-25-pytorch-cp-source.md",
     "raw/2026-12-23-ring-attention-checks.md",
@@ -270,13 +274,9 @@
     "concepts/cp-sequence-sharding.md",
     "queries/npu-training-adaptation-learning-path.md",
     "queries/how-does-pytorch-tp-shard-modules.md",
-    "queries/how-does-pytorch-cp-shard-sequences.md",
-    "queries/ai-infra-capabilities/pytorch-internals-and-compiler.md",
-    "queries/ai-infra-capabilities/kernel-and-performance.md",
     "work/paper-agent/test_inbox.py",
     "work/paper-agent/initial-raw.json",
     "work/paper-agent/inbox.py",
-    "work/paper-agent/__pycache__/screen.cpython-312.pyc",
-    "work/paper-agent/__pycache__/test_screen.cpython-312.pyc"
+    "work/paper-agent/__pycache__/screen.cpython-312.pyc"
   ]
 }

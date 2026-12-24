@@ -43,6 +43,10 @@
 - [[malt|MALT]] — 从多角色推理树中学习生成、验证与修订，核对推理预算
 - [[mas-orchestra|MAS-Orchestra]] — 一次性编排能否获益，怎样排除任务难度的干扰
 
+#### 图像处理与硬件设计
+
+- [[infinite-isp|Infinite-ISP]] — 从 Bayer RAW 追踪到 FPGA 相机输出，理解定点验证、时钟预算与画质对比
+
 ### PyTorch TP
 
 - [[colwise-parallel]] — Linear 按输出特征切分，默认保留分片输出
@@ -104,6 +108,7 @@
 - 生产训练、诊断与容错：[[2026-12-01-megascale|MegaScale]]、[[2026-12-01-llama-3-herd|Llama 3 技术报告]]、[[2026-12-01-understanding-stragglers|Understanding Stragglers]]、[[2026-12-01-traincheck|TrainCheck]]、[[2026-12-01-aegis|AEGIS]]、[[2026-12-01-sdchunter|SDCHunter]]、[[2026-12-01-trainmover|TrainMover]]、[[2026-12-01-opguard|OpGuard]]、[[2026-12-01-robustrl|RobustRL]]
 - 并行训练、算子与性能建模：[[2026-12-01-wlb-llm|WLB-LLM]]、[[2026-12-01-pipefill|PipeFill]]、[[2026-12-01-flextrain|FlexTrain]]、[[2026-12-01-zorse|Zorse]]、[[2026-12-01-hexiscale|HexiScale]]、[[2026-12-01-moeblaze|MoEBlaze]]、[[2026-12-01-charon|Charon]]、[[2026-12-24-rsi-kernel|RSI-Kernel]]
 - 多智能体训练与编排：[[2026-12-01-dr-mas|Dr. MAS]]、[[2026-12-01-mas-gpt|MAS-GPT]]、[[2026-12-01-malt|MALT]]、[[2026-12-01-mas-orchestra|MAS-Orchestra]]
+- [[2026-12-24-infinite-isp|Infinite-ISP]] — 开源硬件 ISP 论文原始 PDF 与书目信息
 - [[2026-11-19-xapp215-hdl-arithmetic]] — Xilinx XAPP215 原始 PDF 与来源信息
 
 - [[raw/2026-08-12-pip-requirements-file-format]] — pip Requirements File Format v26.2.1 官方页面事实摘录

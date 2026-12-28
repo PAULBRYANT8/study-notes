@@ -41,12 +41,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "concepts/deep-learning-training-numerics.md",
+                "file": "log.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "deep-learning-training-numerics"
+              "title": "log"
             }
           },
           {
@@ -55,12 +55,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "entity/rsi-kernel.md",
+                "file": "work/paper-agent/pytorch-cp-sharding-review.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "rsi-kernel"
+              "title": "pytorch-cp-sharding-review"
             }
           }
         ],
@@ -123,7 +123,7 @@
       }
     ],
     "direction": "horizontal",
-    "width": 320.0546875
+    "width": 308.6796875
   },
   "right": {
     "id": "e995bd9c64e4aa41",
@@ -242,18 +242,28 @@
   },
   "active": "7e0d5edf54c2c896",
   "lastOpenFiles": [
-    "entity/infinite-isp.md",
-    "raw/2026-12-24-infinite-isp.md",
-    "raw/2026-12-24-infinite-isp.pdf",
+    "work/paper-agent/pytorch-cp-review-comparison.md",
+    "work/paper-agent/paper-reading-guide.md",
+    "work/paper-agent/claude-review-template.md",
+    "queries/how-does-pytorch-cp-shard-sequences.md",
+    "work/paper-agent/pytorch-cp-sharding-review.md",
+    "raw/2026-07-25-pytorch-cp-source.md",
     "log.md",
-    "raw/2026-12-24-rsi-kernel.md",
+    "work/paper-agent/weekly/2026-12-28.md",
+    "work/isp/ISP数据通路与格式转换-Sensor到VICAP再到VIPROC.md",
+    "concepts/deep-learning-training-numerics.md",
+    "raw/2026-12-24-infinite-isp.md",
+    "index.md",
+    "work/isp/Makefile常用语法与Kbuild笔记.md",
+    "work/isp/Verilog零基础入门与菜鸟教程知识梳理.md",
+    "work/isp/HIRISCV-WFI异常处理旁路与寄存器堆.md",
     "work/isp/Linux 内核 MMU 机制.md",
     "entity/rsi-kernel.md",
+    "entity/infinite-isp.md",
+    "raw/2026-12-24-infinite-isp.pdf",
+    "raw/2026-12-24-rsi-kernel.md",
     "raw/2026-12-24-rsi-kernel.pdf",
-    "work/isp/Makefile常用语法与Kbuild笔记.md",
-    "work/isp/ISP数据通路与格式转换-Sensor到VICAP再到VIPROC.md",
     "concepts/ring-attention.md",
-    "raw/2026-07-25-pytorch-cp-source.md",
     "raw/2026-12-23-ring-attention-checks.md",
     "concepts/tensor-parallel.md",
     "work/paper-agent/__pycache__/test_papers.cpython-312.pyc.135433025731632",
@@ -261,19 +271,9 @@
     "queries/ai-infra-capabilities/distributed-infra.md",
     "queries/ai-infra-capabilities/communication-and-parallelism.md",
     "queries/ai-infra-capabilities/accelerator-architecture.md",
-    "raw/2026-12-23-pytorch-distributed-source.md",
-    "entity/deepseekmoe.md",
     "work/paper-agent/__pycache__/test_inbox.cpython-312.pyc.124019794029872",
     "work/paper-agent/__pycache__/inbox.cpython-312.pyc",
     "work/paper-agent/__pycache__/test_inbox.cpython-312.pyc",
-    "concepts/python-advanced-mechanisms-for-pytorch.md",
-    "concepts/pip-requirements-file-format.md",
-    "concepts/pipeline-parallel.md",
-    "concepts/linux-debugging-for-npu-adaptation.md",
-    "concepts/java-programming-in-ai-era.md",
-    "concepts/cp-sequence-sharding.md",
-    "queries/npu-training-adaptation-learning-path.md",
-    "queries/how-does-pytorch-tp-shard-modules.md",
     "work/paper-agent/test_inbox.py",
     "work/paper-agent/initial-raw.json",
     "work/paper-agent/inbox.py",

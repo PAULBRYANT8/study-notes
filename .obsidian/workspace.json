@@ -55,12 +55,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "work/paper-agent/pytorch-cp-sharding-review.md",
+                "file": "work/isp/ISP子模块原型验证四周入门学习计划.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "pytorch-cp-sharding-review"
+              "title": "ISP子模块原型验证四周入门学习计划"
             }
           }
         ],
@@ -242,11 +242,12 @@
   },
   "active": "7e0d5edf54c2c896",
   "lastOpenFiles": [
+    "work/paper-agent/pytorch-cp-sharding-review.md",
+    "work/isp/ISP子模块原型验证四周入门学习计划.md",
     "work/paper-agent/pytorch-cp-review-comparison.md",
     "work/paper-agent/paper-reading-guide.md",
     "work/paper-agent/claude-review-template.md",
     "queries/how-does-pytorch-cp-shard-sequences.md",
-    "work/paper-agent/pytorch-cp-sharding-review.md",
     "raw/2026-07-25-pytorch-cp-source.md",
     "log.md",
     "work/paper-agent/weekly/2026-12-28.md",
@@ -270,7 +271,6 @@
     "concepts/context-parallel.md",
     "queries/ai-infra-capabilities/distributed-infra.md",
     "queries/ai-infra-capabilities/communication-and-parallelism.md",
-    "queries/ai-infra-capabilities/accelerator-architecture.md",
     "work/paper-agent/__pycache__/test_inbox.cpython-312.pyc.124019794029872",
     "work/paper-agent/__pycache__/inbox.cpython-312.pyc",
     "work/paper-agent/__pycache__/test_inbox.cpython-312.pyc",

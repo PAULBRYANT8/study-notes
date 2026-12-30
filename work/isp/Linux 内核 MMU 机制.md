@@ -227,19 +227,19 @@ DMA（Direct Memory Access，直接内存访问）由控制器或设备内置的
 
 ### 7.1 一次传输的生命周期
 
-1. **准备缓冲区。** 确认设备地址位宽和 DMA mask，确定源、目的、长度、步长、对齐及所有权。源由设备读取，方向为 `DMA_TO_DEVICE`。目的由设备写入，方向为 `DMA_FROM_DEVICE`。
+1. **准备缓冲区。** 确认设备地址位宽和 DMA mask，确定源、目的、长度、步长、对齐及所有权。按设备对内存的访问方向选择映射。设备只读源缓冲区时用 `DMA_TO_DEVICE`，设备只写目的缓冲区且 CPU 仅读取结果时用 `DMA_FROM_DEVICE`。同一映射需要双向传输时用 `DMA_BIDIRECTIONAL`。
 2. **取得设备可访问的地址。** 对满足 DMA 约束且物理连续的内核缓冲区调用 `dma_map_single()`，用 `dma_mapping_error()` 检查是否失败。离散物理页可走 `dma_map_sg()`，返回 0 表示失败。映射可能合并相邻条目。假设传入 4 项、返回 2 段，就用 `sg_dma_address()` 和 `sg_dma_len()` 取这 2 段来配置设备，调用 `dma_sync_sg_for_cpu()`、`dma_sync_sg_for_device()` 或 `dma_unmap_sg()` 时仍传原始条目数 4。不要直接用任意用户指针、`vmalloc` 指针或 `virt_to_phys()` 的结果替代 DMA 映射。
 3. **提交和启动。** 按硬件约定写源、目的、长度或描述符队列，保证描述符内容先于所有权位或 doorbell 对设备可见。地址拆成高低寄存器时按手册规定的顺序和锁存时机写入。使用 Linux DMAengine 时，`dmaengine_submit()` 提交描述符，`dma_async_issue_pending()` 让待处理事务开始执行。
 4. **设备执行。** 地址生成器按长度和步长发请求，FIFO 缓冲读写速率差，状态机追踪响应与错误。完成后由状态位、中断或完成队列通知软件。
 5. **交回缓冲区。** 收到可靠的完成信号后，对一次性 streaming 映射先调用对应的 `dma_unmap_*()`，再由 CPU 读取结果。若保留映射供下一次传输复用，CPU 访问前先按下文同步。超时本身不能证明设备已停，错误路径也要确认访问已停止，才能解除映射并释放内存。
 
-**缓存一致性和执行完成是两件事。** 非一致性平台上，CPU 更新可能还在缓存里，设备写入后 CPU 也可能读到旧副本。对反复使用的 streaming 映射，以单段映射为例，按 DMA API 在 CPU 访问前用 `dma_sync_single_for_cpu()`，交回设备前用 `dma_sync_single_for_device()`，保持设备、长度和方向一致。使用一致性分配也要遵守内存顺序和完成同步，不能让设备读到只写了一半的描述符。
+**缓存一致性和执行完成是两件事。** 非一致性平台上，CPU 更新可能还在缓存里，设备写入后 CPU 也可能读到旧副本。复用单段 streaming 映射时，CPU 访问前用 `dma_sync_single_for_cpu()`，交回设备前用 `dma_sync_single_for_device()`。保持映射设备和方向一致。整段同步用原地址和长度，局部同步可在原映射内指定子区间，需遵守平台的[缓存行对齐要求](https://docs.kernel.org/core-api/dma-api.html#part-ii-non-coherent-dma-allocations)，避免与仍由设备访问的数据共享缓存行。使用一致性分配也要遵守内存顺序和完成同步，不能让设备读到只写了一半的描述符。
 
 参考 [DMA API 的约束与散列表](https://docs.kernel.org/core-api/dma-api.html)、[DMA 映射与同步示例](https://docs.kernel.org/core-api/dma-api-howto.html)及 [DMAengine 客户端流程](https://docs.kernel.org/driver-api/dmaengine/client.html)。
 
 ### 7.2 ISP 与 NPU 中的搬运
 
-- **ISP** 离线路径中，VICAP 把一帧写入 DDR，VIPROC 再读取。检查地址时要把平面起点、每行有效字节、stride、行数和格式一起看。在线直连可能不经过这块帧缓冲区。相关算例见 [[ISP数据通路与格式转换-Sensor到VICAP再到VIPROC]]。
+- **ISP** 离线路径中，VICAP 把一帧写入 DDR，VIPROC 再读取。若两端是独立的 DMA 设备，即使共享同一帧缓冲区，两端的 DMA 地址也可能不同。以 [Linux DMA-BUF](https://docs.kernel.org/driver-api/dma-buf.html#c.dma_buf_map_attachment) 为例，应分别核对各设备的映射段及访问方向，确认写入完成后再让下游读取。对齐帧号后，逐平面核对起点、每行有效字节、stride、行数和格式。在线直连可能不经过这块帧缓冲区。相关算例见 [[ISP数据通路与格式转换-Sensor到VICAP再到VIPROC]]。
 - **NPU** 常用专用搬运引擎在外部存储与片上缓冲区之间移动数据。例如昇腾的向量算例中，MTE2 搬入、Vector 计算、MTE3 搬出。双缓冲让计算单元处理第 $n$ 块时，另一个缓冲区准备第 $n+1$ 块。只有队列可并行、缓冲区足够且依赖同步正确时，才有机会隐藏搬运延迟。不同型号的数据通路应查对应手册。见 [Ascend C 最佳实践，5.4.1](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/82RC1alpha001/opdevg/ascendcbestP/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.2.RC1.alpha001%20Ascend%20C%E6%9C%80%E4%BD%B3%E5%AE%9E%E8%B7%B5%2001.pdf#page=64)。
 
 ## 8. 实战排查：寄存器回读正确，为什么任务仍会失败
@@ -669,7 +669,7 @@ TBU、TCU 的数量和组织方式由具体 IP 决定。功能级 ESL 可以合�
 | 检查权限 | 有效映射只读，当前写操作不允许 | `F_PERMISSION`（`0x13`） |
 | 访问最终数据页 | 翻译已成功，下游目标对该 PA 返回总线错误 | 跟踪互连和设备响应，与读页表失败分开 |
 
-**如何读第 8.1 节的错误日志。** 设 DMA1 使用 SID `0x21`，只开 S1，未携带 SSID。撤掉第二页映射并完成维护后，让第二笔读从页首发出，假设终止时报告 Abort、开启故障记录且事件队列有空间。下面是解码后的示意，字段名和格式随模型而异。
+**如何读跨页故障日志。** 沿用第 11.4 节的 32 B 跨页任务，按第 8.1 节的条件只映射第一页。设 DMA1 使用 SID `0x21`，只开 S1，未携带 SSID。完成失效同步后，让第二笔读从第二页页首发出。假设终止时报告 Abort、开启故障记录且事件队列有空间。下面是解码后的示意，字段名和格式随模型而异。
 
 ```text
 DMA1   READ  SID=0x21  IOVA=0x80000FF0  LEN=16  → PA=0x12345FF0

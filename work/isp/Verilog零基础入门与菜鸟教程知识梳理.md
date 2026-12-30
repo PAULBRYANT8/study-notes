@@ -409,8 +409,8 @@ module tb_counter10;
         expected = 0;
         #1 rst_n = 0; // 显式产生复位下降沿
         #1;
-        if (count !== 4'd0) begin
-            $display("FAIL: reset count=%d", count);
+        if (count !== 4'd0 || at_nine !== 1'b0) begin
+            $display("FAIL: reset count=%0d at_nine=%b", count, at_nine);
             $finish;
         end
         @(negedge clk);
@@ -421,7 +421,8 @@ module tb_counter10;
             else                  expected = expected + 4'd1;
             #1;
             if (count !== expected || at_nine !== (expected == 4'd9)) begin
-                $display("FAIL: step=%0d count=%d expected=%d", i, count, expected);
+                $display("FAIL: step=%0d count=%0d expected=%0d at_nine=%b expected_at_nine=%b",
+                         i, count, expected, at_nine, (expected == 4'd9));
                 $finish;
             end
         end
@@ -431,15 +432,18 @@ module tb_counter10;
 endmodule
 ```
 
-安装相应工具后，在文件所在目录可运行：
+安装 Icarus Verilog 后，在两个文件所在目录用 Bash 运行以下命令。只有编译、仿真都成功且日志中出现完整的 `PASS: counter10` 行，整组命令才返回 0。
 
 ```bash
-iverilog -g2001 -s tb_counter10 -o sim_counter counter10.v tb_counter10.v
-vvp sim_counter
-gtkwave counter10.vcd
+set -o pipefail
+iverilog -g2001 -s tb_counter10 -o sim_counter counter10.v tb_counter10.v &&
+    vvp sim_counter | tee counter10.log &&
+    grep -Fxq 'PASS: counter10' counter10.log
 ```
 
-预期终端打印 `PASS: counter10`。`$display` 打印，`$finish` 结束仿真，`$dumpfile` / `$dumpvars` 生成波形文件。实际测试应继续增加复位中途拉低等场景；仿真通过只覆盖已测试的情形。
+`$display` 打印结果，`$finish` 结束仿真。这里的成功和失败分支都调用 `$finish`，Icarus Verilog 12.0 在两种情况下都可返回 0，所以还要检查日志。若只用 Icarus，也可在失败分支用 [`$finish_and_return(1)`](https://steveicarus.github.io/iverilog/usage/icarus_verilog_extensions.html) 返回非零状态。`$dumpfile` 和 `$dumpvars` 生成波形，运行 `gtkwave counter10.vcd` 可查看。
+
+**验证检查器。** 只在练习副本中把 `assign at_nine = (count == 4'd9);` 的比较值改成 `4'd8`，保持计数器回零条件和 testbench 不变。重新运行，预期在第 8 次计数时看到 `FAIL: step=7 count=8 expected=8 at_nine=1 expected_at_nine=0`，整组命令返回 1。恢复后应再次通过。这个例子说明，计数值正确时，附带标志也可能提前一拍。可对照 [[ISP子模块原型验证四周入门学习计划]] 第 3 周的行尾停顿练习。
 
 教程还涉及文件读写与载入测试数据，例如 `$fopen`、`$fdisplay`、`$fclose`、`$readmemh`；这些常用于自动化测试和初始化，能否用于综合取决于具体结构和工具。
 

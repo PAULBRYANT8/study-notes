@@ -131,7 +131,7 @@ TEXT := $(strip   a   b  )
 - `notdir` / `dir`：提取文件名部分 / 目录部分；`dir` 的结果保留结尾斜杠。
 - `strip`：去掉首尾空白，并把内部连续空白压缩成单个空格。
 - `filter` / `filter-out`：按照模式保留 / 排除单词。
-- `shell`：执行 shell 命令并取其标准输出；它在函数被展开时执行，换行会转换为空格。需要注意执行时机和额外开销。
+- `shell` 在函数展开时执行命令，取其标准输出。GNU Make 去掉末尾的换行，把中间的换行替换为空格。例如 `$(shell printf 'a\nb\n')` 得到 `a b`，末尾没有空格。见 [GNU Make 手册第 8.14 节](https://www.gnu.org/software/make/manual/make.pdf#page=119)。
 
 ```makefile
 CFILES := $(filter %.c,$(SRC))
@@ -244,7 +244,8 @@ make -C /path/to/kernel/build M="$PWD" modules
 - 头文件修改后没有重新编译：检查头文件是否出现在依赖中，考虑使用自动依赖文件。
 - 并行编译偶发失败：检查目标之间是否遗漏依赖，不能只依靠规则书写顺序。
 - 找不到头文件：检查实际编译命令中的 `-I` 路径及顺序；带双引号的 `#include` 还涉及包含文件所在目录等搜索规则。
-- 改了编译选项但没有重新编译：Make 通常只根据依赖和时间戳判断；应采用项目提供的重新构建方式，或将配置变化纳入依赖管理。
+- 改了编译选项但没有重新编译时，先确认用了哪种规则。第 8 节的普通 Makefile 只跟踪文件依赖，单改 `CFLAGS` 不会触发重编。可用 `make -B` 强制重建，或将配置变化纳入依赖。
+- [Kbuild 的标准编译规则还跟踪编译命令](https://docs.kernel.org/kbuild/makefiles.html#dependency-tracking)。改了 `ccflags-y` 后，先用 `V=1` 查看实际执行的命令，再对照目标文件旁的 `.cmd` 记录。例如 `viproc_irq.o` 对应 `.viproc_irq.o.cmd`。如果新参数没有进入命令，先查它写在哪个目录、适用于哪些目标。
 
 ## 11. CMakeLists.txt、Makefile 与 CMake 生成的文件
 

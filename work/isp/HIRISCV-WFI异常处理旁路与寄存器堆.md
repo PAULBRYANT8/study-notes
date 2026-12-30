@@ -27,7 +27,7 @@ CPU 执行 WFI 时，软件提示硬件当前 hart 可以暂停并等待可能�
 
 1. `idu.v:174–177` 比较完整的 32 位指令编码，检测到有效的 WFI 且没有 redirect 时拉高 `idu2ifu_wfi_flag`。它不会像普通运算指令那样通过 `idu_valid` 发往 ALU（见 `idu.v:103–104`）。
 2. `idu.v:240–241` 用 `stall_wfi` 检查 `idu2alu_valid`、`alu2meu_rd_valid` 和 `rf_wvalid`，意图是等待较早的流水线工作排空。信号名暗示它们对应各级有效工作或写回，但仅凭本文件不能证明覆盖了所有可能的副作用，例如是否包含每一种尚未完成的 store。
-3. `ifu.v:112–123` 在当前检测到 WFI 或 `wfi_flag_v` 已置位、且上述三个有效信号均为 0 时产生 `wfi_retire`。**该标志只有复位清零。** 一旦 `wfi_flag_v` 置位，后续只要三个有效信号均为 0，`wfi_retire` 就会保持或再次变为 1，不能将它当作单周期退休脉冲。
+3. `ifu.v:112–123` 中，**只有复位才会清零寄存器 `wfi_flag_v`**。`wfi_retire` 是组合信号。当前检测到 WFI 或 `wfi_flag_v` 已置位时，若上述三个有效信号均为 0，`wfi_retire` 就为 1。任一有效信号拉高时它会变回 0，三个信号再度清零时它又可能变为 1，因此不能把它当作单周期退休脉冲。
 4. `ifu.v:74–87、101–107、125` 在 `wfi_retire` 时把 `core_status` 置为 `2'b11`，通过 `core_status[0]` 抑制后续有效取指输出，并把 `wfi_retire` 纳入 `flush_flag`。从状态赋值和门控方式看，这表示设计试图进入停止取指的状态；没有状态枚举定义可进一步证明完整状态机。
 5. IFU 中看不到中断输入。无异常时，`start_pulse_sync` 可优先把状态置为 `2'b00`，但不会清除 `wfi_flag_v`。如果不复位、三个有效信号持续为 0，启动脉冲结束后就会再次进入 `2'b11`，期间 `flush_flag` 也会抑制有效输出。系统如何唤醒、谁提供恢复 PC，仍需查看顶层。
 
@@ -245,4 +245,19 @@ add x5, x1, x2       # 若 x1 = 7，x2 = 8，则 x5 = 15
 
 `idu.v:197` 把没有匹配到本译码器所列指令的编码归为 `ins_excep`，其中包括合法但未实现的 RV32I 指令。
 
-**验证范围。** 本机用 Verilator 5.020、`--timing -DDLY=0.1` 运行 `tb_alu.sv` 与 `alu.v`，通过 LUI、ADD、JAL、BEQ、旁路、目标对齐和无效周期用例。测试在上升沿后 `#1` 采样，若把寄存器更新延迟也设为 `#1`，采样会与更新同刻，实测首个写有效检查失败。该测试不覆盖 LW、SW、WFI 或全流水线。`lsu.v:44、57–79` 还存在 `always(*)` 缺少 `@`、多处延时宏误用单引号的问题，以上 LSU 描述只反映代码意图。
+### 5.9 如何复跑 ALU 单元测试
+
+本机用 Verilator 5.020 复测，LUI、ADD、JAL、BEQ、旁路输出、目标对齐和无效周期用例通过。测试只例化 ALU，未覆盖 IDU 的旁路选择、LW、SW、WFI 或全流水线。
+
+在本文开头的源码目录运行。先编译 `tb_alu.sv`，其中定义了测试用的最小数据存储器接口。`alu.v:124` 的 `rd_lw_flag` 没有显式声明，Verilator 5.020 默认会因 [IMPLICIT 警告](https://verilator.org/guide/latest/warnings.html#cmdoption-arg-IMPLICIT) 退出。下方命令用 [`-Wno-fatal`](https://verilator.org/guide/latest/exe_verilator.html#cmdoption-Wno-fatal) 保留警告并继续编译，方便复现原代码。修正 RTL 时应显式声明这根单比特线网，再去掉该选项复查。
+
+```bash
+build_dir=$(mktemp -d) &&
+    verilator --binary --timing --top-module tb_alu -DDLY=0.1 -Wno-fatal \
+        --Mdir "$build_dir" tb_alu.sv alu.v &&
+    "$build_dir/Vtb_alu"
+```
+
+预期终端打印 `PASS: LUI, ADD, JAL, BEQ, bypass, alignment and invalid cycles`。`tb_alu.sv:63–68` 在上升沿后 `#1` 采样，若把寄存器更新延迟也设为 `#1`，采样会与更新同刻，实测首个写有效检查失败。
+
+联调前还有两处要核对。`ifu.v:151、156` 使用的是 `DLV`，只定义 `DLY` 时预处理器找不到该宏，需确认工程是否另有定义。`lsu.v:44、57–79` 的 `always(*)` 缺少 `@`，多处延时宏误用单引号。以上 LSU 描述只反映代码意图。
